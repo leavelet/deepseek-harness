@@ -65,8 +65,7 @@ export interface SessionOptions {
 export class Session implements SessionFace {
   // ---- Window and derived state (all private; the snapshot is the only read API) ----
   private events: SessionEvent[] = []
-  /** Wire views aligned with `events` by index (envelope-level annotations; undefined = no view).
-   *  Kept parallel rather than merged so `events` stays the raw log slice (model-visible ⟺ logged). */
+  /** Wire views aligned with the history-projected `events` by index. */
   private views: (ToolEventView | undefined)[] = []
   private baseSeq = 0
   private hasMore = false
@@ -83,7 +82,7 @@ export class Session implements SessionFace {
   private pendingCache: { rev: number; value: PendingInteraction[] } | null = null
   /** Authoritative stream-only inbox snapshot; pending work never hits history. */
   private readonly queueMirror = new SessionQueueMirror()
-  /** Session-owned business Context engine over the contiguous raw window. */
+  /** Session-owned business Context engine over history projections plus the raw live tail. */
   private readonly conversation: ConversationNodeAssembler
   private running = false
   private address: SubagentAddress | undefined
@@ -398,7 +397,7 @@ export class Session implements SessionFace {
       this.events = [...older.map(e => e.event), ...this.events]
       this.views = [...older.map(e => e.view), ...this.views]
       /* v8 ignore next -- the ?? arm needs older[0] undefined, but the empty-page branch above already returned. */
-      this.baseSeq = older[0]?.event.seq ?? this.baseSeq
+      this.baseSeq = older[0] === undefined ? this.baseSeq : historyEntryFirstSeq(older[0])
       this.hasMore = result.value.hasMore
       this.conversation.prepend(older.map(conversationInput), this.hasMore)
     } catch (error) {
@@ -643,7 +642,7 @@ export class Session implements SessionFace {
     }
   }
 
-  /** Install the history window + stitch the liveBuffer (seq is the sole dedup key).
+  /** Install the history window + stitch the liveBuffer (event.seq is the sole dedup key).
    *  Stitching MUST NOT route through acceptLiveEvent: openState is still 'loading' here
    *  (doOpen flips it after install), so recursing would push every buffered event straight
    *  back into liveBuffer where nothing ever drains it — a silent drop loop.
@@ -653,7 +652,7 @@ export class Session implements SessionFace {
   private installWindow(entries: HistoryEntry[], hasMore: boolean, projections?: ProjectionsBaseline): void {
     this.events = entries.map(e => e.event)
     this.views = entries.map(e => e.view)
-    this.baseSeq = this.events[0]?.seq ?? 0
+    this.baseSeq = entries[0] === undefined ? 0 : historyEntryFirstSeq(entries[0])
     this.hasMore = hasMore
     if (this.events.some(event => event.type === 'turn/start')) this.firstPromptPendingTurn = false
     this.conversation.replaceWindow(entries.map(conversationInput), hasMore)
@@ -678,9 +677,8 @@ export class Session implements SessionFace {
 
   /** Land a live session/event (open/repair in flight -> buffer; overlapping seq -> drop;
    *  a seq gap -> buffer + tail-page repull instead of appending a hole (a gap is an
-   *  expected reconnect-window artifact, repaired by refetch). The window stays one contiguous
-   *  raw range, which lets Conversation Definitions correlate every recorded event between its
-   *  ends and lets a compaction checkpoint resolve its cited summary event. */
+   *  expected reconnect-window artifact, repaired by refetch). History entries preserve their
+   *  represented seq spans, so the projected window joins the raw live tail without a durable gap. */
   private acceptLiveEvent(event: SessionEvent, view?: ToolEventView): void {
     if (this.openState === 'loading' || this.stitching) {
       this.liveBuffer.push({ event, view })
@@ -782,6 +780,11 @@ export class Session implements SessionFace {
 /** Convert one wire history row into the assembler's transport-neutral input. */
 function conversationInput(entry: HistoryEntry): ConversationEventInput {
   return { event: entry.event, view: entry.view }
+}
+
+/** First durable seq represented by one history projection entry. */
+function historyEntryFirstSeq(entry: HistoryEntry): number {
+  return entry.firstSeq ?? entry.event.seq
 }
 
 /** A generic command row alone remains control-plane content; every other visible Chat Node activates the conversation. */

@@ -475,6 +475,16 @@
     },
     {
       "doc": "docs/subsystems/session.md",
+      "symbol": "SessionChunkRun",
+      "source": "packages/core/session/src/index.ts"
+    },
+    {
+      "doc": "docs/subsystems/session.md",
+      "symbol": "SessionLogCut",
+      "source": "packages/core/session/src/index.ts"
+    },
+    {
+      "doc": "docs/subsystems/session.md",
       "symbol": "Session",
       "source": "packages/core/session/src/index.ts",
       "projection": "public-api"

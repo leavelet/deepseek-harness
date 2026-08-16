@@ -17,8 +17,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { Session, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionInspection, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import type { SessionProjectionCache } from '@deepseek-ai/dsh-session-projection-cache'
 import { SubagentError } from './error.ts'
@@ -377,7 +377,7 @@ async function resolveColdIdentity(
     }
   }
   assertListingNotCancelled(signal)
-  let inspected: { meta: SessionHeader; events: readonly SessionEvent[] }
+  let inspected: SessionInspection
   try {
     inspected = await persistence.inspect(childId, signal)
   } catch {
@@ -395,7 +395,7 @@ async function resolveColdIdentity(
   }
   let identity: SubagentIdentityProjection | null | undefined
   try {
-    identity = projections.restore({}, inspected.events, 0).snapshot.values.subagent
+    identity = projections.restoreLog({}, inspected.log).snapshot.values.subagent
   } catch {
     // The restore folds EVERY registered unit over this child's log, so any
     // unit's fold or schema can reject damaged payloads — deterministic data

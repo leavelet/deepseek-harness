@@ -6,8 +6,8 @@ import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentHandle, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionId, SessionLogCut } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
@@ -102,6 +102,34 @@ describe('sessions.fork', () => {
     await ctx.fiber.dispose()
   })
 
+  it('materializes only the selected fork prefix', async () => {
+    const ctx = await composed()
+    const source = liveAgent(ctx, 'session-bounded-fork', 100)
+    const base = source.readLog()
+    const materialized: Array<readonly [number | undefined, number | undefined]> = []
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values: (from, to) => base.values(from, to),
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => base.valuesOf(types, from, to),
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize(from, to) {
+        materialized.push([from, to])
+        return base.materialize(from, to)
+      },
+    }
+    vi.spyOn(source, 'readLog').mockReturnValue(tracked)
+    const eventsSnapshot = vi.spyOn(source, 'events', 'get')
+
+    const response = await api(ctx).sessions.fork(request({ sessionId: source.id, atSeq: 1 }))
+    expect(response.result.ok).toBe(true)
+    expect(materialized).toEqual([[0, 3]])
+    expect(eventsSnapshot).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
   it('attaches a subagent fork to its nearest workspace-owning ancestor', async () => {
     const accounted: SessionId[] = []
     const attachSession = vi.fn<(sessionId: SessionId) => Promise<void>>()
@@ -170,9 +198,10 @@ describe('sessions.fork', () => {
       },
       { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
     ] as SessionEvent[]
+    const log = sessionLogCutFromEvents(events)
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([header]),
-      inspect: () => Promise.resolve({ meta: header, events }),
+      inspect: () => Promise.resolve({ meta: header, log, events }),
     } as never)
     ctx.provide('sessionQuery', {
       traceSession: () => Promise.resolve({

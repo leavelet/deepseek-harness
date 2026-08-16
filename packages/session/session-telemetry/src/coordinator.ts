@@ -137,13 +137,22 @@ export class SessionTelemetryCoordinator {
    */
   captureSession(session: Session, throughSeq?: number): void {
     const cursor = handoffCursor.get(session) ?? session.firstLiveSeq - 1
+    const log = session.readLog()
+    const end = throughSeq === undefined
+      ? log.length
+      : Math.max(0, Math.min(log.length, throughSeq + 1))
+    const trackedEnd = Math.max(0, Math.min(end, cursor + 1))
+    const seen = this.seen(session)
+    for (const run of log.chunkRuns(0, trackedEnd)) seen.add(`${run.turn}:${run.step}`)
+
     // Containment is PER EVENT: one rejected record is withheld fail-closed
-    // while the rest of the historical replay proceeds.
-    for (const event of session.events) {
-      if (throughSeq !== undefined && event.seq > throughSeq) break
+    // while the rest of the unhanded suffix proceeds. Historical chunks at or
+    // below the cursor were summarized above without decoding their payloads.
+    const replayFrom = Math.max(0, cursor + 1)
+    if (replayFrom >= end) return
+    for (const event of log.values(replayFrom, end)) {
       this.contain(() => {
-        if (event.seq <= cursor) this.track(session, event)
-        else this.captureEvent(session, event)
+        this.captureEvent(session, event)
       })
     }
   }
@@ -167,13 +176,6 @@ export class SessionTelemetryCoordinator {
     if (this.adopted.has(session)) return
     this.adopted.add(session)
     this.captureSession(session)
-  }
-
-  /** Feed the chunk projection without handing off — the ≤cursor half of re-adoption. */
-  private track(session: Session, event: SessionEvent): void {
-    if (event.type === 'assistant/chunk') {
-      this.seen(session).add(`${event.data.turn}:${event.data.step}`)
-    }
   }
 
   /** Project, redact, and hand one event to the backend. */

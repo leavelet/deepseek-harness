@@ -36,11 +36,13 @@
 
 普通类（不是 Cordis 服务）。活跃会话通过 `ctx.sessions.create()` 创建，脱离态的回放或检查会话通过 `Session.create()` 创建；脱离态工厂不会发布生命周期事件，也不会将会话绑定到 fiber。
 
+- `Session.fromRestoreRecords()` 接管已验证存储记录的所有权，并在重建逻辑日志时保留打包分片行。`Session.fromRestoreRecordsAsync()` 生成相同的脱离态 Session，但会在有界恢复批次之间让出执行权，使冷加载不会独占宿主事件循环。
 - `session.append(type, data, opts?)` 会为持久数据和 surface 元数据制作快照并冻结它们，校验标记形态、被引用的源事件 seq、替换覆盖完整性，以及仅修改内容的单个 `tool/result` 重写，随后同步提交，再在彼此独立的失败收容下通知观察者。对已挂接会话的重入追加会被拒绝，运行时检查也覆盖扩宽后的联合类型和已加载日志。
 - `session.deriveMessages()` 对每个新的 surface 条目只做一次增量投影，并返回一个新数组，其中包含这些条目存储的完整、带标识且冻结的消息。assistant 消息的模型来源会保留生成该消息的提供方和模型，以及适配器私有回放状态。surface 重写会重建投影；不存在原始日志回退。
 - `session.deriveEventMessage(event)` 是重建和请求检查使用的规范逐事件投影。
 - `session.surface` 暴露只读 `SessionSurface` 视图，由会话唯一的增量 surface 管理器所有；每次提交重写，`replaceGeneration` 都会变化。
-- `session.events` 是按追加失效的缓存冻结快照；已接受事件保持深度冻结。
+- `session.readLog()` 无需分配完整事件数组即可捕获一个不可变的逻辑前缀。它提供经过校验的点读取、区间读取与反向读取，基于紧凑类型索引的按类型迭代器，分片连续段摘要，以及显式的有界 `materialize()`。
+- `session.events` 是确实需要完整冻结数组的消费方所使用的兼容接口。它惰性实体化，在下次 append 前缓存该展开结果，并且绝不改变之前返回的快照。
 - `session.seq`、`session.id`：当前序号和只读类型化身份。
 - `session.header: SessionHeader`：脱离、深冻结的创建元数据（`version`、`id`、`createdAt`，以及可选的 `cwd`／`parentSession`／`seedLength`／`delegationDepth`）。构造时会校验持久记录，并要求其中的 id 与 `session.id` 一致。
 
@@ -52,7 +54,11 @@
 
 ### 分片行存储编解码器（`chunk-rows.ts`）
 
-共享的[存储编解码器](src/chunk-rows.ts)在事件序列与紧凑行之间无损转换。它会逐字保留无法识别的事件，并拒绝形态错误的编码行；是否启用打包写入由持久化后端决定。
+共享的[存储编解码器](src/chunk-rows.ts)在事件序列与紧凑行之间无损转换。它会逐字保留无法识别的事件，并拒绝形态错误的编码行；是否启用打包写入由持久化后端决定。Session 也会私下使用同一行词汇：符合条件的连续分片 delta 在恢复后保持打包状态，在实时 append 期间也可以被打包；所有公共读取仍保留原始逻辑事件边界、seq、时间戳和深度不可变性。
+
+### 增量事件折叠
+
+`SessionEventFold<State>` 统一实现根据已声明事件类型集合派生的惰性逐会话状态。已经初始化的折叠会直接消费送达的 `session/event`，只回放遗漏的选定类型前缀，忽略已被更早读取消费的通知，并且只在 reducer 成功后推进水位线。会修改状态的 reducer 在异常后必须保持可重试。
 
 ### Surface 类型
 
@@ -88,7 +94,7 @@
 
 ### 扩展点
 
-- 持久化插件：订阅 `session/event`（延后写入），并在 `session/flush`（受等待）及 fiber dispose（资源释放）时排空。持久后端读取日志并重新加载到实时会话；这类后端会把元数据约定（`SessionHeader`、`session.header`）与日志一同存储。
+- 持久化插件：订阅 `session/event`（延后写入），并在 `session/flush`（受等待）及 fiber dispose（资源释放）时排空。持久后端通过 `Session.fromRestoreRecordsAsync()` 移交已验证存储记录，使打包行保持紧凑，并让长时间恢复 CPU 工作主动让出执行权；这类后端会把元数据约定（`SessionHeader`、`session.header`）与日志一同存储。
 - 回放／fork：`create(id, { seed })` 校验并冻结连续的当前格式日志，再重建 surface；请求头必须包含提供方／模型，assistant 消息必须包含提供方／模型溯源信息。持久化层在构造该当前格式 seed 前负责读取兼容性处理。`fork(source, boundary?, childSessionId?)` 选择已完成轮次前缀并记录谱系。
 - 压缩：`dsh-compaction-basic` 为摘要检查点追加一个替换用 `user/message`，而 `dsh-compaction-tool-result-pruner` 追加仅修改内容的 `tool/result` 替换。工具配对边界策略及其缓存归 [`dsh-compaction` seam](../../compaction/compaction/README.md) 所有；此包拥有有序 surface 成员关系、替换校验与 `replaceGeneration`。
 

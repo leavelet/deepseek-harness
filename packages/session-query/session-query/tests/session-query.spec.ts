@@ -1,9 +1,10 @@
 import { createUserMessage, createMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi } from 'vitest'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import SessionPersistence, { SessionPersistenceCorruptionError, SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import SessionQueryEngine, {
   SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY,
   type SessionEventSurface,
@@ -76,23 +77,23 @@ class TestPersistence extends SessionPersistence {
     return Promise.resolve()
   }
 
-  load(id: SessionIdType): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
+  load(id: SessionIdType): Promise<SessionInspection> {
     return this.inspect(id)
   }
 
   inspect(
     id: SessionIdType,
     signal?: AbortSignal,
-  ): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
+  ): Promise<SessionInspection> {
     TestPersistence.inspectCalls.push(id)
     TestPersistence.inspectSignals.push(signal)
     if (TestPersistence.inspectOverride !== undefined) {
-      return TestPersistence.inspectOverride(id, signal)
+      return TestPersistence.inspectOverride(id, signal).then(inspectionFromEntry)
     }
     if (TestPersistence.inspectFailure !== undefined) return rejectUnknown(TestPersistence.inspectFailure)
     const entry = TestPersistence.entries.get(id)
     if (entry === undefined) return Promise.reject(new Error('missing test session'))
-    const result = structuredClone(entry)
+    const result = inspectionFromEntry(entry)
     TestPersistence.inspectEffect?.()
     TestPersistence.inspectEffect = undefined
     return Promise.resolve(result)
@@ -120,6 +121,12 @@ class TestPersistence extends SessionPersistence {
       revision: SessionPersistenceRevision(`events:${entry.events.length}`),
     }))
   }
+}
+
+function inspectionFromEntry(entry: { meta: SessionHeader; events: SessionEvent[] }): SessionInspection {
+  const snapshot = structuredClone(entry)
+  const log = sessionLogCutFromEvents(snapshot.events)
+  return { meta: snapshot.meta, log, events: log.materialize() }
 }
 
 async function liveContext(config: ConstructorParameters<typeof TestSessionQueryEngine>[1] = {}): Promise<Context> {
@@ -436,7 +443,7 @@ describe('session-query exact reads', () => {
     expect(snapshot).toEqual({ session: valid, events: validEvents })
     Object.assign(snapshot.events[0]!, { time: 999 })
     expect(TestPersistence.entries.get(valid.id)?.events[0]?.time).toBe(10)
-    await expect(ctx.sessionQuery.readSession(corrupt.id)).rejects.toThrow('seed event at index 0 has seq 1')
+    await expect(ctx.sessionQuery.readSession(corrupt.id)).rejects.toThrow('session log event at index 0 has seq 1')
   })
 
   it('prefers a live owner that attaches while its persisted prefix is inspected', async () => {

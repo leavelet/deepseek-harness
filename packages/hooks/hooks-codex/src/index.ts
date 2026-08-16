@@ -278,9 +278,9 @@ export function apply(ctx: Context, config: Config): void {
 /* jscpd:ignore-start */
 function lastTurn(agent: Agent | undefined): number {
   if (!agent) return 0
-  const last = [...agent.session.events].findLast(e => e.type === 'turn/start')
+  for (const event of agent.session.readLog().reverseValuesOf(['turn/start'])) return event.data.turn
   /* v8 ignore next -- agent-present turnBase callers are tool/stop extension points inside an open turn. */
-  return last?.type === 'turn/start' ? last.data.turn : 0
+  return 0
 }
 
 function blocksToText(content: ContentBlock[]): string {

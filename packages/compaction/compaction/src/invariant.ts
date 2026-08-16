@@ -10,6 +10,16 @@ import type { CompactionCheckpointSource } from './checkpoint.ts'
 import type {} from './types.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-compaction'
+const ORPHAN_REPLAY_TYPES = ['compaction/start', 'compaction/end', 'session/end-seed'] as const
+const COMPACTION_REPLAY_TYPES = [
+  'turn/start',
+  'turn/end',
+  'session/end-seed',
+  'user/message',
+  'compaction/start',
+  'compaction/summary',
+  'compaction/end',
+] as const
 
 /** Cordis companion plugin name. */
 export const name = 'compaction-invariant'
@@ -74,7 +84,7 @@ function validateCheckpoint(
 
 /** Compaction starts still unmatched when a later seed boundary made them stale. */
 function inheritedOrphanStartSeqs(
-  events: readonly SessionEvent[],
+  events: Iterable<SessionEvent>,
 ): ReadonlySet<number> {
   const stale = new Set<number>()
   let openStartSeq: number | undefined
@@ -251,8 +261,9 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   const seed = (session: Session): SessionTrace => {
     const trace: SessionTrace = { openTurn: null, compaction: undefined }
     traces.set(session, trace)
-    const staleOrphanStartSeqs = inheritedOrphanStartSeqs(session.events)
-    for (const event of session.events) {
+    const log = session.readLog()
+    const staleOrphanStartSeqs = inheritedOrphanStartSeqs(log.valuesOf(ORPHAN_REPLAY_TYPES))
+    for (const event of log.valuesOf(COMPACTION_REPLAY_TYPES)) {
       // Constructor-seed repair boundaries can precede the end-seed marker
       // that proves an inherited orphan stale. Replay that inherited prefix
       // without letting the soon-to-be-cleared bracket veto its repair.

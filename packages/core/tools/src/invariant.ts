@@ -6,6 +6,12 @@ import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-inva
 import type { ToolExecution, ToolExecutionResult } from './index.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-tools'
+const DISPATCH_REPLAY_TYPES = [
+  'turn/start',
+  'turn/end',
+  'tool/code-dispatch-start',
+  'tool/code-dispatch',
+] as const
 
 /** Cordis companion plugin name. */
 export const name = 'tools-invariant'
@@ -58,13 +64,12 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   const seed = (session: Session): number | null => {
     let openTurn: number | null = null
     dispatchRoots.set(session, new Map())
-    for (const event of session.events) {
+    for (const event of session.readLog().valuesOf(DISPATCH_REPLAY_TYPES)) {
       validateDispatch(session, event)
       commitDispatch(session, event)
       if (event.type === 'turn/start') openTurn = event.data.turn
       else if (event.type === 'turn/end') openTurn = null
-      else if ((event.type === 'tool/code-dispatch-start' || event.type === 'tool/code-dispatch')
-        && openTurn === null) {
+      else if (openTurn === null) {
         fail(`${event.type} appended outside any open turn`)
       }
     }

@@ -4,6 +4,7 @@ import { createUserMessage, CallId, HarnessError, type ContentBlock  } from '@de
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import ApprovalService, { type ApprovalOutcome, type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import ToolRuntime, {
   defineContentToolFixture, defineTool, JsonSchemaError, parameterSchemaSpecToJsonSchema, validateArgs, ToolArgsError, ToolNotFoundError,
   TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH,
@@ -718,14 +719,12 @@ describe('ToolRuntime', () => {
   })
 
   describe('ask routing through ctx.approval', () => {
-    /**
-     * A minimal Agent stand-in — the approval seam reaches
-     * `agent.session.append` and folds `.events`; the seeded open turn
-     * satisfies request()'s enclosure precondition.
-     */
+    /** A typed Agent stand-in whose real Session satisfies the open-turn audit precondition. */
     function fakeAgent(): Agent {
+      const session = Session.create(SessionId('tools-approval'))
+      session.append('turn/start', { turn: 1 })
       return {
-        session: { events: [{ type: 'turn/start' }], append: () => ({}) },
+        session,
       } as unknown as Agent
     }
 

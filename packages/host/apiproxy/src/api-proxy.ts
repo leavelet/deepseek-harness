@@ -6,18 +6,20 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { scheduler } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type { Agent, ModelSelection, ModelSelectionRef, AgentOptions, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-presets/types'
 import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { contentHasImage, createUserMessage, freezeMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { contentHasImage, createUserMessage, freezeMessage, isTokenDelta, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageSource } from '@deepseek-ai/dsh-llm'
-import { isAppendSurfaceEvent, isJsonValue } from '@deepseek-ai/dsh-session'
-import type { JsonValue, Session, SessionEvent, SessionEventMap, SessionHeader, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { SessionEventFold, isAppendSurfaceEvent, isJsonValue, packChunkRuns } from '@deepseek-ai/dsh-session'
+import type { ChunkRow, JsonValue, Session, SessionEvent, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionLogCut, UserMessage } from '@deepseek-ai/dsh-session'
+import type { SessionInspection, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { SessionQueryError, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
 import { SubagentError } from '@deepseek-ai/dsh-subagent'
 import type { SubagentListEntry as CatalogSubagentListEntry } from '@deepseek-ai/dsh-subagent'
@@ -138,6 +140,26 @@ export const DEFAULT_COLD_BLANK_PROBE_MAX_BYTES = 1024
 /** Conversation message event types (the pagination counting unit). */
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
 
+/** CPU interval before a worst-case attachment authorization scan yields. */
+const ATTACHMENT_SCAN_YIELD_INTERVAL_MS = 10
+
+/** Known image-bearing event types whose sparse indexes cover normal Web reads. */
+const INDEXED_ATTACHMENT_EVENT_TYPES = [
+  'user/message',
+  'assistant/message',
+  'tool/result',
+  'agent/inbox/spliced',
+  'tool/code-dispatch',
+] as const satisfies readonly SessionEventType[]
+
+const indexedAttachmentEventTypes = new Set<SessionEventType>([
+  ...INDEXED_ATTACHMENT_EVENT_TYPES,
+  'assistant/chunk',
+])
+
+/** Per-cut authorization results; a later append produces a different cut. */
+const attachmentReferences = new WeakMap<SessionLogCut, Map<string, Promise<ImageAttachmentRef | undefined>>>()
+
 /** Decode the browser payload while rejecting non-canonical base64 forms. */
 function decodeBase64(data: string): Uint8Array {
   const decoded = Buffer.from(data, 'base64')
@@ -236,13 +258,62 @@ function messagesHaveImage(messages: readonly { content: readonly ContentBlock[]
   return messages.some(message => contentHasImage(message.content))
 }
 
-/** Resolve the first reference matching one opaque id. */
-function referencedImage(events: readonly SessionEvent[], attachmentId: string): ImageAttachmentRef | undefined {
+/** Search one event iterator while periodically returning control to the host. */
+async function findReferencedImage(
+  events: Iterable<SessionEvent>,
+  attachmentId: string,
+  skipTypes?: ReadonlySet<SessionEventType>,
+): Promise<ImageAttachmentRef | undefined> {
+  let checked = 0
+  let yieldDeadline = performance.now() + ATTACHMENT_SCAN_YIELD_INTERVAL_MS
   for (const event of events) {
-    const found = imageInEvent(event, ref => String(ref.attachmentId) === attachmentId)
-    if (found !== undefined) return found
+    checked += 1
+    if (skipTypes?.has(event.type) !== true) {
+      const found = imageInEvent(event, ref => String(ref.attachmentId) === attachmentId)
+      if (found !== undefined) return found
+    }
+    if ((checked & 0xFF) === 0 && performance.now() >= yieldDeadline) {
+      await scheduler.yield()
+      yieldDeadline = performance.now() + ATTACHMENT_SCAN_YIELD_INTERVAL_MS
+    }
   }
   return undefined
+}
+
+/**
+ * Resolve one session-authorized image without expanding the complete log.
+ * Sparse known carriers cover ordinary messages, queued input, nested code
+ * dispatches, and compaction replacements. The final generic pass preserves
+ * support for plugin-defined event carriers and yields during a negative scan.
+ */
+async function scanReferencedImage(log: SessionLogCut, attachmentId: string): Promise<ImageAttachmentRef | undefined> {
+  const indexed = await findReferencedImage(
+    log.reverseValuesOf(INDEXED_ATTACHMENT_EVENT_TYPES),
+    attachmentId,
+  )
+  if (indexed !== undefined) return indexed
+
+  const streamed = await findReferencedImage(
+    log.reverseValuesOf(['assistant/chunk']),
+    attachmentId,
+  )
+  if (streamed !== undefined) return streamed
+
+  return findReferencedImage(log.reverseValues(), attachmentId, indexedAttachmentEventTypes)
+}
+
+/** Share one stable-cut authorization scan among duplicate image reads. */
+function referencedImage(log: SessionLogCut, attachmentId: string): Promise<ImageAttachmentRef | undefined> {
+  let references = attachmentReferences.get(log)
+  if (references === undefined) {
+    references = new Map()
+    attachmentReferences.set(log, references)
+  }
+  const existing = references.get(attachmentId)
+  if (existing !== undefined) return existing
+  const pending = scanReferencedImage(log, attachmentId)
+  references.set(attachmentId, pending)
+  return pending
 }
 
 /**
@@ -283,33 +354,193 @@ function isAborted(signal: AbortSignal): boolean {
  * Message-boundary pagination: count maxMessages append-origin messages
  * backwards from the window tail. Replacement copies never entered the
  * conversation a reader sees — they restate a shadowed range for the model
- * alone — so they consume no quota; the page stays one contiguous raw range,
+ * alone — so they consume no quota; the selected source stays one contiguous raw range,
  * which keeps a compaction's log-only `compaction/summary` record on the same page as its
  * replacement. The cut is the starting seq of the oldest message group (chunks
  * group via sourceEventSeqs — never cut mid-message). The tail page naturally
  * includes the in-progress partial.
  */
+type HistoryLog = Pick<SessionLogCut, 'length' | 'reverseValuesOf' | 'materialize'>
+
 function paginate(
-  events: readonly SessionEvent[],
+  log: HistoryLog,
   beforeSeq: number | undefined,
   maxMessages: number,
-): { events: SessionEvent[]; hasMore: boolean } {
-  const window = beforeSeq === undefined ? [...events] : events.filter(event => event.seq < beforeSeq)
+): { events: readonly SessionEvent[]; hasMore: boolean } {
+  const end = beforeSeq === undefined ? log.length : Math.min(beforeSeq, log.length)
   let count = 0
   let cut = 0
-  for (let i = window.length - 1; i >= 0; i--) {
-    const event = window[i] as SessionEvent
-    if (!MESSAGE_TYPES.has(event.type) || !isAppendSurfaceEvent(event)) continue
+  for (const event of log.reverseValuesOf(['user/message', 'assistant/message'], 0, end)) {
+    if (!isAppendSurfaceEvent(event)) continue
     count++
     const sources = (event as { sourceEventSeqs?: number[] }).sourceEventSeqs
-    const groupStart = sources !== undefined && sources.length > 0 ? Math.min(event.seq, ...sources) : event.seq
+    let groupStart = event.seq
+    if (sources !== undefined) {
+      for (const seq of sources) groupStart = Math.min(groupStart, seq)
+    }
     if (count >= maxMessages) {
       cut = groupStart
       break
     }
   }
-  const page = window.filter(event => event.seq >= cut)
-  return { events: page, hasMore: cut > 0 }
+  return { events: log.materialize(cut, end), hasMore: cut > 0 }
+}
+
+interface ProjectedHistoryEvent {
+  readonly firstSeq?: number
+  readonly event: SessionEvent
+}
+
+/** Timestamp of one member in a packed delta row. */
+function chunkMemberTime(row: ChunkRow, index: number): number {
+  let time = row.time0
+  for (let current = 0; current < index; current += 1) {
+    // Row validation guarantees one gap between every adjacent member.
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    time += row.data.dt[current]!
+  }
+  return time
+}
+
+/** Merge one contiguous member range into an equivalent history projection event. */
+function mergedChunkEvent(
+  row: ChunkRow,
+  start: number,
+  end: number,
+  timeIndex: number,
+): SessionEvent<'assistant/chunk'> {
+  const seq = row.seq0 + end
+  const time = chunkMemberTime(row, timeIndex)
+  switch (row.type) {
+    case 'text-chunks':
+      return {
+        type: 'assistant/chunk', seq, time,
+        data: {
+          turn: row.data.turn,
+          step: row.data.step,
+          chunk: { type: 'text-delta', index: row.data.index, text: row.data.texts.slice(start, end + 1).join('') },
+        },
+      }
+    case 'reasoning-chunks':
+      return {
+        type: 'assistant/chunk', seq, time,
+        data: {
+          turn: row.data.turn,
+          step: row.data.step,
+          chunk: { type: 'reasoning-delta', index: row.data.index, text: row.data.texts.slice(start, end + 1).join('') },
+        },
+      }
+    case 'tool-call-chunks':
+      return {
+        type: 'assistant/chunk', seq, time,
+        data: {
+          turn: row.data.turn,
+          step: row.data.step,
+          chunk: {
+            type: 'tool-call-delta',
+            index: row.data.index,
+            id: row.data.id,
+            ...row.data.name === undefined ? {} : { name: row.data.name },
+            argumentsDelta: row.data.args.slice(start, end + 1).join(''),
+          },
+        },
+      }
+  }
+}
+
+/**
+ * Compact one unfinished delta run while retaining exact first-token and
+ * first-visible boundaries used by client timing and partial-state folds.
+ */
+function projectChunkRow(row: ChunkRow): SessionEvent<'assistant/chunk'>[] {
+  const members = row.type === 'tool-call-chunks' ? row.data.args : row.data.texts
+  let tokenIndex: number
+  let visibleIndex = -1
+  if (row.type === 'tool-call-chunks') {
+    tokenIndex = row.data.name === undefined
+      ? row.data.args.findIndex(fragment => fragment !== '')
+      : 0
+  } else {
+    tokenIndex = row.data.texts.findIndex(text => text !== '')
+    visibleIndex = row.data.texts.findIndex(text => text.trim() !== '')
+  }
+  const boundaries = [...new Set([tokenIndex, visibleIndex].filter(index => index >= 0))]
+    .sort((left, right) => left - right)
+  const projected: SessionEvent<'assistant/chunk'>[] = []
+  let start = 0
+  for (const boundary of boundaries) {
+    projected.push(mergedChunkEvent(row, start, boundary, boundary))
+    start = boundary + 1
+  }
+  if (start < members.length) {
+    projected.push(mergedChunkEvent(row, start, members.length - 1, start))
+  }
+  return projected
+}
+
+/** Remove provenance from a completed Assistant event after the cited chunks are projected. */
+function withoutSourceSeqs(event: SessionEvent): SessionEvent {
+  const raw = event as SessionEvent & { sourceEventSeqs?: readonly number[] }
+  const { sourceEventSeqs: _sourceEventSeqs, ...projected } = raw
+  return projected
+}
+
+/**
+ * Project one contiguous raw page into a smaller sequence-span-preserving page.
+ * Completed streams retain only their first token-bearing delta and usage chunks;
+ * uncited delta runs merge without changing their accumulated content.
+ */
+function projectHistoryEvents(events: readonly SessionEvent[]): ProjectedHistoryEvent[] {
+  const first = events[0]
+  if (first === undefined) return []
+  const bySeq = new Map(events.map(event => [event.seq, event]))
+  const omitted = new Set<number>()
+  const compactedMessages = new Set<number>()
+  for (const event of events) {
+    if (event.type !== 'assistant/message') continue
+    const sourceEventSeqs = event.sourceEventSeqs
+    if (sourceEventSeqs === undefined || sourceEventSeqs.length === 0) continue
+    const chunks: Array<SessionEvent<'assistant/chunk'>> = []
+    let complete = true
+    for (const seq of sourceEventSeqs) {
+      const source = bySeq.get(seq)
+      if (source?.type !== 'assistant/chunk'
+        || source.data.turn !== event.data.turn
+        || source.data.step !== event.data.step) {
+        complete = false
+        break
+      }
+      chunks.push(source)
+    }
+    if (!complete) continue
+    const firstToken = chunks.find(source => isTokenDelta(source.data.chunk))
+    for (const source of chunks) {
+      if (source.seq !== firstToken?.seq && source.data.chunk.type !== 'usage') {
+        omitted.add(source.seq)
+      }
+    }
+    compactedMessages.add(event.seq)
+  }
+
+  const retained = events.filter(event => !omitted.has(event.seq))
+  const records = packChunkRuns(retained)
+  const projected: ProjectedHistoryEvent[] = []
+  let firstSeq = first.seq
+  for (const record of records) {
+    const output = record.type === 'text-chunks'
+      || record.type === 'reasoning-chunks'
+      || record.type === 'tool-call-chunks'
+      ? projectChunkRow(record)
+      : [compactedMessages.has(record.seq) ? withoutSourceSeqs(record) : record]
+    for (const event of output) {
+      projected.push({
+        ...firstSeq === event.seq ? {} : { firstSeq },
+        event,
+      })
+      firstSeq = event.seq + 1
+    }
+  }
+  return projected
 }
 
 /** Wrap an ok result echoing the request's rpcId. */
@@ -505,7 +736,7 @@ function jobViews(snapshots: readonly JobSnapshot[]): JobView[] {
  * (list-hidden, reusable).
  */
 function sessionBlank(session: Session): boolean {
-  return !session.events.some(event => event.type === 'turn/start')
+  return liveSessionListMetadata.read(session).value.blank
 }
 
 /** Advance the Session-list hint projection by one committed event. */
@@ -518,6 +749,16 @@ function applySessionListMetadata(state: SessionListMetadata, event: SessionEven
     ? state
     : { blank, lastPromptAt }
 }
+
+interface LiveSessionListMetadata {
+  value: SessionListMetadata
+}
+
+const liveSessionListMetadata = new SessionEventFold<LiveSessionListMetadata>(
+  () => ({ value: { blank: true, lastPromptAt: null } }),
+  (state, event) => { state.value = applySessionListMetadata(state.value, event) },
+  ['turn/start', 'user/message'],
+)
 
 /** Fold exact list metadata for an attached Session. */
 function sessionListMetadata(events: readonly SessionEvent[]): SessionListMetadata {
@@ -532,7 +773,7 @@ function sessionListUpdatedAt(header: SessionHeader, metadata: SessionListMetada
 }
 
 /** Shared Session-header projection for list baselines and creation frames. */
-function sessionListFields(header: SessionHeader, events: readonly SessionEvent[] = []): {
+function sessionListFields(header: SessionHeader, session?: PresetBearingSession): {
   parentSessionId?: SessionId
   origin?: 'subagent'
   cwd?: string
@@ -541,7 +782,7 @@ function sessionListFields(header: SessionHeader, events: readonly SessionEvent[
   // The preset comes from the log, not the header: a session that switched
   // while blank ran its turns under the newer composition, and a picker
   // showing the creation-time value would contradict what the model saw.
-  const agentPreset = resolveSessionPreset({ header, events })
+  const agentPreset = session === undefined ? header.agentPreset : resolveSessionPreset(session)
   return {
     ...header.parentSession === undefined ? {} : { parentSessionId: header.parentSession },
     ...header.origin === undefined ? {} : { origin: header.origin },
@@ -552,13 +793,13 @@ function sessionListFields(header: SessionHeader, events: readonly SessionEvent[
 
 /** SessionSummary projection for attached (in-memory) sessions. */
 function summarize(session: Session, running: boolean): SessionSummary {
-  const metadata = sessionListMetadata(session.events)
+  const metadata = liveSessionListMetadata.read(session).value
   return {
     sessionId: session.id,
     updatedAt: sessionListUpdatedAt(session.header, metadata),
     running,
     blank: metadata.blank,
-    ...sessionListFields(session.header, session.events),
+    ...sessionListFields(session.header, session),
   }
 }
 
@@ -785,9 +1026,8 @@ function viewFor(
  * window — a cross-page pairing soft-falls to no view) and by live-path table
  * misses after a reconnect-eviction.
  */
-function backscanArgs(events: readonly SessionEvent[], callId: string): { name: string; args: unknown } | undefined {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i] as SessionEvent
+function backscanArgs(eventsNewestFirst: Iterable<SessionEvent>, callId: string): { name: string; args: unknown } | undefined {
+  for (const event of eventsNewestFirst) {
     if (event.type !== 'tool/call') continue
     const data = event.data as ToolCallData
     if (data.callId !== callId) continue
@@ -801,19 +1041,36 @@ function backscanArgs(events: readonly SessionEvent[], callId: string): { name: 
   return undefined
 }
 
+/** Iterate one detached page newest-first without copying it. */
+function reversePage(events: readonly SessionEvent[]): Iterable<SessionEvent> {
+  return (function* (): Generator<SessionEvent> {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      // Loop bounds prove the page entry exists.
+      // oxlint-disable-next-line typescript/no-non-null-assertion
+      yield events[index]!
+    }
+  })()
+}
+
 /** Render one detached history page through the same presenter path as ordinary history. */
 function historyPage(
   ctx: Context,
-  events: readonly SessionEvent[],
+  log: HistoryLog,
   beforeSeq: number | undefined,
   maxMessages: number | undefined,
   scope?: ScopeKey,
 ): { events: HistoryEntry[]; hasMore: boolean } {
-  const page = paginate(events, beforeSeq, maxMessages ?? DEFAULT_MAX_MESSAGES)
+  const page = paginate(log, beforeSeq, maxMessages ?? DEFAULT_MAX_MESSAGES)
+  const projected = projectHistoryEvents(page.events)
+  const projectedEvents = projected.map(entry => entry.event)
   return {
-    events: page.events.map((event) => {
-      const view = viewFor(ctx, event, callId => backscanArgs(page.events, callId), scope)
-      return { event, ...view === undefined ? {} : { view } }
+    events: projected.map(({ event, firstSeq }) => {
+      const view = viewFor(ctx, event, callId => backscanArgs(reversePage(projectedEvents), callId), scope)
+      return {
+        ...firstSeq === undefined ? {} : { firstSeq },
+        event,
+        ...view === undefined ? {} : { view },
+      }
     }),
     hasMore: page.hasMore,
   }
@@ -836,7 +1093,7 @@ function historyPage(
  */
 type HistorySource =
   | { readonly kind: 'attached'; readonly session: Session }
-  | { readonly kind: 'detached'; readonly header: SessionHeader; readonly events: SessionEvent[] }
+  | { readonly kind: 'detached'; readonly header: SessionHeader; readonly log: SessionLogCut }
 
 function projectionsFor(ctx: Context, session: Session): SessionProjectionsBlock | undefined {
   const registry = ctx.get('sessionProjections')
@@ -869,11 +1126,14 @@ function listProjectionsFor(ctx: Context, meta: SessionHeader, session: Session 
 /** Projection baseline for a detached history tail without Agent activation. */
 function detachedProjectionsFor(
   ctx: Context,
-  events: readonly SessionEvent[],
+  meta: SessionHeader,
+  log: SessionLogCut,
 ): SessionProjectionsBlock | undefined {
+  const cache = ctx.get('sessionProjectionCache')
+  if (cache !== undefined) return cache.snapshotLog(meta, log)
   const registry = ctx.get('sessionProjections')
   if (registry === undefined) return undefined
-  return registry.restore({}, events, 0).snapshot
+  return registry.restoreLog({}, log).snapshot
 }
 
 /**
@@ -1132,6 +1392,10 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   const muxQueues = new Set<FrameQueue<RpcRequest<MuxFrame>>>()
   const imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
 
+  ctx.on('session/event', (session, event) => {
+    liveSessionListMetadata.advance(session, event)
+  })
+
   /** Serialize image admission with model selection for one agent. */
   function serializeImageAdmission<T>(agent: Agent, operation: () => Promise<T>): Promise<T> {
     const result = (imageAdmissionChains.get(agent) ?? Promise.resolve()).then(operation)
@@ -1253,7 +1517,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   ): boolean => hasApiRemoteSubagentOwner(ctx, session, agent)
   const subagentOwnershipError = (sessionId: SessionId): RpcError =>
     apiRemoteSubagentOwnershipError(sessionId)
-  const inspectServable = (sessionId: SessionId): Promise<{ meta: SessionHeader; events: SessionEvent[] }> =>
+  const inspectServable = (sessionId: SessionId): Promise<SessionInspection> =>
     inspectApiRemoteSession(ctx, sessionId)
   // Cold resume composes the preset the session recorded, for the same reason
   // `session.create` does: its history was produced under that composition.
@@ -1266,8 +1530,8 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   // restore that history under the old tool set.
   const agentFor = createApiRemoteAgentResolver(ctx, {
     agentOptions,
-    setup: async ({ meta, events }) =>
-      (await composeAgent(resolveSessionPreset({ header: meta, events }))).setup,
+    setup: async ({ meta, log }) =>
+      (await composeAgent(resolveSessionPreset({ header: meta, log }))).setup,
   })
 
   /** Send one transient frame to every connected mux consumer. */
@@ -1293,6 +1557,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       key: 'sessionListMetadata',
       schema: sessionListMetadataProjectionSchema,
       init: () => ({ blank: true, lastPromptAt: null }),
+      eventTypes: ['turn/start', 'user/message'],
       apply: applySessionListMetadata,
       view: state => state,
       stateVersion: 1,
@@ -1317,6 +1582,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       key: 'imageLimits',
       schema: imageLimitsProjectionSchema,
       init: () => null,
+      eventTypes: [],
       apply: state => state,
       view: () => projectionCtx.attachments.imageLimits,
       stateVersion: 1,
@@ -1431,16 +1697,14 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       // request's event is therefore the newest asked event that is still
       // undecided, unclaimed by another pending entry, and — when the ask
       // names a call — carries the same callId.
-      const events = req.agent.session.events
       const claimed = new Set<ApprovalRequestId>()
       for (const entry of pendingApprovals.values()) claimed.add(entry.approvalId)
       const decided = new Set<ApprovalRequestId>()
       let approvalId: ApprovalRequestId | undefined
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const event = events[i] as SessionEvent
+      for (const event of req.agent.session.readLog().reverseValuesOf(['approval/asked', 'approval/decided'])) {
         if (event.type === 'approval/decided') {
           decided.add(event.data.id)
-        } else if (event.type === 'approval/asked') {
+        } else {
           if (decided.has(event.data.id) || claimed.has(event.data.id)) continue
           // Symmetric pairing: a callId-bearing ask only takes its own call's
           // record, and a callId-less ask only takes a callId-less record —
@@ -1491,21 +1755,26 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   type SessionReadState = {
     id: SessionId
     header: SessionHeader
-    events: SessionEvent[]
+    log: SessionLogCut
   }
 
   /** Read one stable session prefix without acquiring an Agent owner. */
   async function readSessionState(sessionId: SessionId): Promise<SessionReadState> {
     const attached = ctx.sessions.get(sessionId)
     if (attached !== undefined) {
+      const log = attached.readLog()
       return {
         id: attached.id,
         header: attached.header,
-        events: [...attached.events],
+        log,
       }
     }
     const inspected = await inspectServable(sessionId)
-    return { id: inspected.meta.id, header: inspected.meta, events: inspected.events }
+    return {
+      id: inspected.meta.id,
+      header: inspected.meta,
+      log: inspected.log,
+    }
   }
 
   /** Resolve the Workspace inherited by a fork without making ordinary loose lineage grouped. */
@@ -1527,25 +1796,25 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
    * acquiring an Agent owner. This is the read's only asynchronous step
    * besides ensuring the composition; {@link historyCutOf} takes the cut.
    * @param sessionId - the transcript being read.
-   * @returns the attached session, or the inspected detached header and events.
+   * @returns the attached session, or the inspected detached header and log cut.
    * @throws {@link ApiRemoteSessionNotFound} when no project-backed session has that identity.
    */
   async function historySourceFor(sessionId: SessionId): Promise<HistorySource> {
     const attached = ctx.sessions.get(sessionId)
     if (attached !== undefined) return { kind: 'attached', session: attached }
     const inspected = await inspectServable(sessionId)
-    return { kind: 'detached', header: inspected.meta, events: inspected.events }
+    return { kind: 'detached', header: inspected.meta, log: inspected.log }
   }
 
   /**
-   * The header and events {@link presenterScopeFor} reads to decide which
+   * The header and log {@link presenterScopeFor} reads to decide which
    * composition a transcript ran under.
    * @param source - the live or detached session this read is served from.
-   * @returns that session's creation header and its events.
+   * @returns that session's creation header and stable log cut.
    */
   function sourceSession(source: HistorySource): PresetBearingSession {
-    if (source.kind === 'detached') return { header: source.header, events: source.events }
-    return { header: source.session.header, events: source.session.events }
+    if (source.kind === 'detached') return { header: source.header, log: source.log }
+    return source.session
   }
 
   /**
@@ -1563,14 +1832,14 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
   function historyCutOf(
     source: HistorySource,
     includeProjections: boolean,
-  ): { events: SessionEvent[]; projections?: SessionProjectionsBlock } {
+  ): { log: HistoryLog; projections?: SessionProjectionsBlock } {
     if (source.kind === 'detached') {
-      const projections = includeProjections ? detachedProjectionsFor(ctx, source.events) : undefined
-      return { events: source.events, ...projections === undefined ? {} : { projections } }
+      const projections = includeProjections ? detachedProjectionsFor(ctx, source.header, source.log) : undefined
+      return { log: source.log, ...projections === undefined ? {} : { projections } }
     }
-    const events = [...source.session.events]
+    const log = source.session.readLog()
     const projections = includeProjections ? projectionsFor(ctx, source.session) : undefined
-    return { events, ...projections === undefined ? {} : { projections } }
+    return { log, ...projections === undefined ? {} : { projections } }
   }
 
   /**
@@ -1648,7 +1917,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
           }
           // Resolved from the log, not the header: a session that switched
           // while blank ran every turn under the newer composition.
-          const storedPreset = resolveSessionPreset({ header: inspected.meta, events: inspected.events })
+          const storedPreset = resolveSessionPreset({ header: inspected.meta, log: inspected.log })
           assertPresetUnchanged(sessionId, presetId, storedPreset)
           // The stored preset wins over anything the request names: a resumed
           // session's history was produced under that composition, and
@@ -2251,7 +2520,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
           // at N with a baseline folded to N+1.
           const scope = await presenterScopeFor(sessionId, sourceSession(source))
           const cut = historyCutOf(source, beforeSeq === undefined)
-          const page = historyPage(ctx, cut.events, beforeSeq, maxMessages, scope)
+          const page = historyPage(ctx, cut.log, beforeSeq, maxMessages, scope)
           return ok(request, {
             events: page.events,
             hasMore: page.hasMore,
@@ -2375,18 +2644,22 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             details: {},
           })
         }
-        const events = source.events
         // An in-log anchor belongs to the turn containing it and must never
         // clip backward to an earlier completed turn. Omitted and past-end
         // anchors retain the last-completed-turn shortcut.
-        const lastSeq = events.at(-1)?.seq ?? -1
-        const anchoredBoundary = atSeq === undefined
-          ? undefined
-          : events.find(e => e.type === 'turn/end' && e.seq >= atSeq)
-        const boundary = anchoredBoundary
-          ?? (atSeq === undefined || atSeq > lastSeq
-            ? events.findLast(e => e.type === 'turn/end')
-            : undefined)
+        const lastSeq = source.log.length - 1
+        let boundary: SessionEvent<'turn/end'> | undefined
+        if (atSeq !== undefined && atSeq <= lastSeq) {
+          for (const event of source.log.valuesOf(['turn/end'], atSeq)) {
+            boundary = event
+            break
+          }
+        } else {
+          for (const event of source.log.reverseValuesOf(['turn/end'])) {
+            boundary = event
+            break
+          }
+        }
         if (boundary === undefined) {
           return err(request, {
             code: 'fork-unavailable',
@@ -2400,8 +2673,11 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         // injections) up to the next turn/start: they are standalone events, so
         // the seed stays balanced, and the child inherits a title generated
         // right after the boundary turn.
-        let cut = boundary.seq + 1
-        while (cut < events.length && events[cut]?.type !== 'turn/start') cut++
+        let cut = source.log.length
+        for (const event of source.log.valuesOf(['turn/start'], boundary.seq + 1)) {
+          cut = event.seq
+          break
+        }
         let workspace: Workspace | undefined
         try {
           workspace = await forkWorkspace(source)
@@ -2418,11 +2694,12 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         // those tools, and composing anything else would strand the tool calls
         // it already carries. Now that no model-facing row sits in the host
         // plane, composing nothing would leave the child with no tools at all.
-        const forkComposition = await composeAgent(resolveSessionPreset(source))
+        const forkComposition = await composeAgent(resolveSessionPreset({ header: source.header, log: source.log }))
+        const seed = source.log.materialize(0, cut)
         try {
           await ctx.agents.create({
             sessionId: childId,
-            seed: events.slice(0, cut),
+            seed,
             meta: {
               ...source.header.cwd === undefined ? {} : { cwd: source.header.cwd },
               parentSession: source.id,
@@ -2535,7 +2812,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             details: {},
           })
         }
-        const ref = referencedImage(state.events, String(attachmentId))
+        const ref = await referencedImage(state.log, String(attachmentId))
         if (ref === undefined) {
           return err(request, {
             code: 'attachment-error',
@@ -2677,12 +2954,12 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         // in-memory snapshot and the registry's live watermark projections; a
         // cold child is one persistence inspection plus a detached fold.
         let header: SessionHeader
-        let events: SessionEvent[]
+        let log: HistoryLog
         let projections: SessionProjectionsBlock | undefined
         const attached = ctx.sessions.get(childSessionId)
         if (attached !== undefined) {
           header = attached.header
-          events = [...attached.events]
+          log = attached.readLog()
           projections = beforeSeq === undefined
             ? subagentHistoryProjections(ctx, childSessionId, () => projectionsFor(ctx, attached))
             : undefined
@@ -2690,9 +2967,13 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
           try {
             const inspected = await inspectServable(childSessionId)
             header = inspected.meta
-            events = inspected.events
+            log = inspected.log
             projections = beforeSeq === undefined
-              ? subagentHistoryProjections(ctx, childSessionId, () => detachedProjectionsFor(ctx, inspected.events))
+              ? subagentHistoryProjections(
+                ctx,
+                childSessionId,
+                () => detachedProjectionsFor(ctx, inspected.meta, inspected.log),
+              )
               : undefined
           } catch (error: unknown) {
             if (signal?.aborted) {
@@ -2730,7 +3011,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             details: { childSessionId },
           })
         }
-        const page = historyPage(ctx, events, beforeSeq, maxMessages)
+        const page = historyPage(ctx, log, beforeSeq, maxMessages)
         return ok(request, { ...page, ...projections === undefined ? {} : { projections } })
       },
 
@@ -3487,7 +3768,8 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             }
             const view = viewFor(
               ctx, event,
-              callId => openCalls.get(session.id)?.get(callId) ?? backscanArgs(session.events, callId),
+              callId => openCalls.get(session.id)?.get(callId)
+                ?? backscanArgs(session.readLog().reverseValuesOf(['tool/call']), callId),
               ctx.agents.get(session.id),
             )
             queue.push(frame({ type: 'session/event', sessionId: session.id, event, ...view === undefined ? {} : { view } }))
@@ -3551,7 +3833,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
               // has run no turn yet, so this is constantly true in practice.
               blank: sessionBlank(session),
               // Including cwd lets the client group the new session without refreshing the list.
-              ...sessionListFields(session.header, session.events),
+              ...sessionListFields(session.header, session),
             }))
           }),
           ctx.on('session/disposed', (session: Session) => {

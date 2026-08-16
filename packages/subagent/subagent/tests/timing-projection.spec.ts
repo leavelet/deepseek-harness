@@ -47,14 +47,14 @@ describe('subagent timing projection', () => {
     ])).toEqual({ settledMs: 5_100 })
   })
 
-  it('exposes an open turn start and never subtracts time for reversed boundaries', () => {
+  it('exposes an open turn boundary and ignores transport events', () => {
     expect(fold([
       event('turn/start', 0, 1_000),
       event('subagent/descriptor', 1, 1_100),
       event('turn/end', 2, 900),
       event('turn/start', 3, 2_000),
       event('assistant/chunk', 4, 2_500),
-    ])).toEqual({ settledMs: 0, active: { since: 2_000, through: 2_500 } })
+    ])).toEqual({ settledMs: 0, active: { since: 2_000, through: 2_000 } })
   })
 
   it('ignores completed pre-descriptor turns and unrelated events', () => {

@@ -8,9 +8,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import {
   SessionId,
-  type SessionEvent,
   type SessionHeader,
   type SessionId as SessionIdValue,
+  type SessionLogCut,
 } from '@deepseek-ai/dsh-session'
 import type {
   SessionLineageNode,
@@ -22,7 +22,7 @@ import { serviceBoundary } from './service-boundary.ts'
 interface Caller {
   readonly id: SessionIdValue
   readonly header: SessionHeader
-  readonly events: readonly SessionEvent[]
+  readonly log: SessionLogCut
 }
 
 interface TitleView {
@@ -62,7 +62,7 @@ function callerOf(exec: ToolRunContext): Caller {
   return {
     id: agent.session.id,
     header: agent.session.header,
-    events: agent.session.events,
+    log: agent.session.readLog(),
   }
 }
 

@@ -9,10 +9,22 @@ import type { Context } from '@deepseek-ai/cordis'
 import { assertNever } from '@deepseek-ai/dsh-llm'
 import type { CallId } from '@deepseek-ai/dsh-llm'
 import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-invariants'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionChunkRun, SessionEvent } from '@deepseek-ai/dsh-session'
 import { TOOL_NOT_STARTED } from './repair.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-session'
+const STRUCTURAL_REPLAY_TYPES = [
+  'turn/start',
+  'turn/end',
+  'step/start',
+  'step/end',
+  'assistant/message',
+  'tool/call',
+  'tool/result',
+  'todo/write',
+  'request/header',
+  'request/context',
+] as const
 
 /** Cordis companion plugin name. */
 export const name = 'session-invariant'
@@ -186,6 +198,15 @@ function applyTransition(trace: SessionTrace, transition: SessionTraceTransition
   }
 }
 
+/** Validate and advance one payload-free historical chunk interval. */
+function applyChunkRun(trace: SessionTrace, run: SessionChunkRun, fail: InvariantFailure): void {
+  if (run.from <= trace.lastSeq) {
+    fail(`seq must strictly increase: saw chunk run at ${run.from} after ${trace.lastSeq}`)
+  }
+  requireOpenStep(trace, 'assistant/chunk', run.turn, run.step, fail)
+  trace.lastSeq = run.to - 1
+}
+
 /** Install the session contribution into its child registration fiber. */
 const install: InvariantInstaller = Object.assign((ctx: Context, fail: InvariantFailure) => {
   const traces = new WeakMap<Session, SessionTrace>()
@@ -207,9 +228,21 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   const seedSession = (session: Session): SessionTrace => {
     const trace = freshTrace()
     traces.set(session, trace)
-    for (const event of session.events) {
-      applyTransition(trace, validateEvent(trace, event, fail))
+    const log = session.readLog()
+    const events = log.valuesOf(STRUCTURAL_REPLAY_TYPES)[Symbol.iterator]()
+    const chunks = log.chunkRuns()[Symbol.iterator]()
+    let event = events.next()
+    let chunk = chunks.next()
+    while (!event.done || !chunk.done) {
+      if (!chunk.done && (event.done || chunk.value.from < event.value.seq)) {
+        applyChunkRun(trace, chunk.value, fail)
+        chunk = chunks.next()
+      } else if (!event.done) {
+        applyTransition(trace, validateEvent(trace, event.value, fail))
+        event = events.next()
+      }
     }
+    trace.lastSeq = log.length - 1
     return trace
   }
 

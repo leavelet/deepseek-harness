@@ -46,11 +46,15 @@ export const Config: z<Config> = z.object({
  * @returns the seed events, contiguous from seq 0; empty when no turn has completed.
  */
 function completedTurnPrefix(parent: Agent): SessionEvent[] {
-  const events = parent.session.events
-  const lastEnd = events.findLast(e => e.type === 'turn/end')
+  const log = parent.session.readLog()
+  let lastEnd: SessionEvent<'turn/end'> | undefined
+  for (const event of log.reverseValuesOf(['turn/end'])) {
+    lastEnd = event
+    break
+  }
   if (lastEnd === undefined) return []
   // seq === array index (the append contract), so slice up to and including it.
-  return events.slice(0, lastEnd.seq + 1)
+  return [...log.values(0, lastEnd.seq + 1)]
 }
 
 /**

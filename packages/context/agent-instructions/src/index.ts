@@ -49,8 +49,9 @@ function visibleBaselineSource(
       return message.source
     }
   }
+  const log = agent.session.readLog()
   for (const seq of agent.session.surface.nodes.toReversed()) {
-    const event = agent.session.events[seq]
+    const event = log.at(seq)
     if (event?.type === 'user/message'
       && event.data.source.kind === 'agent-instructions'
       && event.data.source.baseline === true) return event.data.source
@@ -223,10 +224,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const syncInbox = (agent: Agent, claimed: readonly UserMessage[], desired: UserMessage | undefined): void => {
     const pending = agent.inbox.nextStep.filter(isWorkspaceContext)
+    const log = agent.session.readLog()
     const alreadySupplied = desired !== undefined && (
       claimed.some(message => sameContextPayload(message, desired))
       || agent.session.surface.nodes.some((seq) => {
-        const event = agent.session.events[seq]
+        const event = log.at(seq)
         return event?.type === 'user/message' && sameContextPayload(event.data, desired)
       })
     )
@@ -282,13 +284,15 @@ export function apply(ctx: Context, config: Config): void {
   const stepIsOpen = (session: Session): boolean => {
     const known = openSteps.get(session)
     if (known !== undefined) return known
-    let open = false
-    for (const event of session.events) {
-      if (event.type === 'step/start') open = true
-      else if (event.type === 'step/end' || event.type === 'turn/end') open = false
+    for (const event of session.readLog().reverseValuesOf(['step/start', 'step/end', 'turn/end'])) {
+      if (event.type === 'step/start') {
+        openSteps.set(session, true)
+        return true
+      }
+      break
     }
-    openSteps.set(session, open)
-    return open
+    openSteps.set(session, false)
+    return false
   }
 
   const projectTouch = (touch: ProjectionTouch): void => {

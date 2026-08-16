@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
+import { sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
 import { deriveEventMessage, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
@@ -313,11 +314,12 @@ export class MessageFeedbackService extends TypertRemoteService {
 
   /** Require the exact finalized append-origin assistant message projection. */
   private hasFeedbackTarget(inspection: SessionInspection, messageId: MessageFeedbackItem['messageId']): boolean {
-    return inspection.events.some((event) => {
-      if (event.type !== 'assistant/message' || !isAppendSurfaceEvent(event)) return false
+    for (const event of inspection.log.valuesOf(['assistant/message'])) {
+      if (!isAppendSurfaceEvent(event)) continue
       const message = deriveEventMessage(event)
-      return message?.role === 'assistant' && message.id === messageId
-    })
+      if (message?.role === 'assistant' && message.id === messageId) return true
+    }
+    return false
   }
 
   /**
@@ -333,9 +335,13 @@ export class MessageFeedbackService extends TypertRemoteService {
           `message-feedback: no durability listener participated for live session '${inspection.meta.id}'`,
         )
       }
-      return await this.ctx.sessionPersistence.readFrom(inspection.meta.id, 0)
+      const durable = await this.ctx.sessionPersistence.readFrom(inspection.meta.id, 0)
+      const log = sessionLogCutFromEvents(durable.events)
+      return { meta: durable.meta, log, events: log.materialize() }
     }
-    return await this.ctx.sessionPersistence.readFrom(inspection.meta.id, 0)
+    const durable = await this.ctx.sessionPersistence.readFrom(inspection.meta.id, 0)
+    const log = sessionLogCutFromEvents(durable.events)
+    return { meta: durable.meta, log, events: log.materialize() }
   }
 
   /** Validate optional-note semantics and the configured complete UTF-8 byte bound. */

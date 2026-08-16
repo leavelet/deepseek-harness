@@ -1088,6 +1088,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the cut (`asOfSeq` = lowest served-row watermark), or `undefined` when no usable row exists for this lifecycle.',
       },
       {
+        signature: 'snapshotLog(meta: SessionHeader, log: SessionLogCut): ProjectionSnapshot',
+        description: 'Restore an exact detached-log projection cut from identity-matching cache rows. The supplied log remains authoritative: stale rows replay only their own suffix, missing or version-mismatched rows refold only their declared event types, and the refreshed checkpoint is written back fail-soft.',
+        parameters: [{ name: 'meta', description: 'stored Session header identifying the cache lifecycle.' }, { name: 'log', description: 'stable complete logical log cut for the same inspection.' }],
+        returns: 'projection values at exactly `log.length - 1`.',
+      },
+      {
         signature: 'async write(session: Session): Promise<void>',
         description: 'Durably checkpoint one live session NOW (both mandatory points call this; tests and carriers may too). The registry cut is snapshotted at this boundary (states are live references), then the whole record is replaced. NOT fail-soft — callers on the fail-soft paths contain it.',
         parameters: [{ name: 'session', description: 'the live session to checkpoint.' }],
@@ -1104,7 +1110,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   {
     key: 'sessionProjections',
     summary: '`ctx.sessionProjections`: the projection unit table and its drive.',
-    description: '`ctx.sessionProjections`: the projection unit table and its drive. The service subscribes to `session/event` once; every committed event passes every registered unit\'s `apply` (eager drive), and a changed state reference notifies the change feed with the schema-validated view. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the in-memory log on first touch (event or read). Registration is an effect (disposer rides the calling fiber): an unloaded domain plugin\'s key disappears from snapshots and clients read it as capability absence. Domain plugins register under `ctx.inject([\'sessionProjections\'], …)` so headless assemblies without the registry stay unaffected. Registrants sharing a key share one unit and are counted: the same tool package mounted in N agent presets registers N times, and the key survives until the last one unloads.',
+    description: '`ctx.sessionProjections`: the projection unit table and its drive. The service subscribes to `session/event` once; every committed event advances every registered unit\'s watermark, while only declared event types reach `apply`. A changed state reference notifies the change feed with the schema-validated view. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the in-memory log on first touch (event or read). Registration is an effect (disposer rides the calling fiber): an unloaded domain plugin\'s key disappears from snapshots and clients read it as capability absence. Domain plugins register under `ctx.inject([\'sessionProjections\'], …)` so headless assemblies without the registry stay unaffected. Registrants sharing a key share one unit and are counted: the same tool package mounted in N agent presets registers N times, and the key survives until the last one unloads.',
     methods: [
       {
         signature: 'register<K extends keyof SessionProjectionMap, S>(definition: ProjectionDefinition<K, S>): () => void',
@@ -1147,6 +1153,17 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Cold read: fold every registered unit over a stored log suffix, seeding each from its checkpoint row when usable — the one read recipe (cached state + forward tail replay + `view`) applied without a live `Session`. Call with the events returned by a persistence `readFrom(id, restoreFloor(checkpoint))` and that same floor as `baseSeq`; the floor\'s one-below anchor makes the supplied end honest, so a shrunk log is detected here. A row is usable iff its `ver` matches the live unit\'s `stateVersion`, it does not predate `baseSeq` (`seq >= baseSeq - 1`), and it does not claim events past the supplied end (`seq <= endSeq`); an unusable row is discarded and its key refolds from `init` — which is only sound over the full log, so a discarded row with `baseSeq > 0` throws (the caller re-reads from seq 0, e.g. after a crash-repair truncation shrank the log below a row\'s watermark).',
         parameters: [{ name: 'checkpoint', description: 'persisted rows for one session (possibly stale or empty).' }, { name: 'events', description: 'the stored events with `seq >= baseSeq`, in seq order.' }, { name: 'baseSeq', description: 'the seq `events` starts at (its first event\'s seq when non-empty).' }],
         returns: 'the snapshot cut at the supplied log end (`asOfSeq` is the last supplied event\'s seq, `baseSeq - 1` for an empty tail) plus the refreshed checkpoint rows at that cut, ready for a durable write-back.',
+      },
+      {
+        signature: 'restoreLog( checkpoint: ProjectionCheckpoint, log: SessionLogCut, baseSeq: number = 0, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }',
+        description: 'Cold full-log read over a stable Session cut. Selected-type definitions use the packed log index; an `\'all\'` definition still observes every event.',
+        parameters: [{ name: 'checkpoint', description: 'persisted rows for one session (possibly stale or empty).' }, { name: 'log', description: 'stable complete logical log cut.' }, { name: 'baseSeq', description: 'first sequence represented by the supplied cut.' }],
+        returns: 'the projection snapshot and refreshed checkpoint at the cut end.',
+      },
+      {
+        signature: 'restoreSession(session: Session, checkpoint: ProjectionCheckpoint): void',
+        description: 'Initialize absent live cells from a persisted checkpoint and the Session\'s stable current log. Each unit resumes from its own usable watermark, so a missing or version-mismatched lightweight unit does not force unrelated units to replay packed stream events from seq zero. Existing cells remain authoritative and are never replaced.',
+        parameters: [{ name: 'session', description: 'live Session whose absent cells should be initialized.' }, { name: 'checkpoint', description: 'persisted rows for the same Session lifecycle.' }],
       },
     ],
   },
@@ -3527,7 +3544,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ProjectionDefinition',
-    declaration: 'export interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {\n    key: K;\n    schema: ZodType<SessionProjectionMap[K]>;\n    init(): S;\n    apply(state: S, event: SessionEvent): S;\n    view(state: S): SessionProjectionMap[K];\n    stateVersion: number;\n}',
+    declaration: 'export interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {\n    key: K;\n    schema: ZodType<SessionProjectionMap[K]>;\n    init(): S;\n    eventTypes: readonly SessionEventType[] | \'all\';\n    apply(state: S, event: SessionEvent): S;\n    view(state: S): SessionProjectionMap[K];\n    stateVersion: number;\n}',
   },
   {
     name: 'ProjectionSnapshot',
@@ -3726,6 +3743,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionAvailability = \'live\' | \'persisted\';',
   },
   {
+    name: 'SessionChunkRun',
+    declaration: 'export interface SessionChunkRun {\n    readonly from: number;\n    readonly to: number;\n    readonly turn: number;\n    readonly step: number;\n}',
+  },
+  {
     name: 'SessionEvent',
     declaration: 'export type SessionEvent<T extends SessionEventType = SessionEventType> = {\n    [K in SessionEventType]: {\n        type: K;\n        seq: number;\n        time: number;\n        data: SessionEventMap[K];\n        ignorable?: true;\n    } & (K extends SurfaceEventType ? {\n        sourceEventSeqs?: number[];\n        surfaceOp?: SurfaceOp;\n    } : object);\n}[T];',
   },
@@ -3803,7 +3824,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionInspection',
-    declaration: 'export interface SessionInspection {\n    readonly meta: SessionHeader;\n    readonly events: readonly SessionEvent[];\n}',
+    declaration: 'export interface SessionInspection {\n    readonly meta: SessionHeader;\n    readonly log: SessionLogCut;\n    readonly events: readonly SessionEvent[];\n}',
   },
   {
     name: 'SessionLineageNode',
@@ -3816,6 +3837,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionLocation',
     declaration: 'export interface SessionLocation {\n    readonly kind: string;\n    readonly path: string;\n}',
+  },
+  {
+    name: 'SessionLogCut',
+    declaration: 'export interface SessionLogCut {\n    readonly length: number;\n    at(seq: number): SessionEvent | undefined;\n    values(from?: number, to?: number): Iterable<SessionEvent>;\n    reverseValues(from?: number, to?: number): Iterable<SessionEvent>;\n    valuesOf<T extends SessionEventType>(types: readonly T[], from?: number, to?: number): Iterable<SessionEvent<T>>;\n    reverseValuesOf<T extends SessionEventType>(types: readonly T[], from?: number, to?: number): Iterable<SessionEvent<T>>;\n    chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun>;\n    materialize(from?: number, to?: number): readonly SessionEvent[];\n}',
   },
   {
     name: 'SessionLogSnapshot',

@@ -8,7 +8,7 @@ import { createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm
 
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, type Session, type SessionEvent, type SessionLogCut } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   SessionTelemetryCoordinator,
@@ -308,6 +308,20 @@ describe('SessionTelemetryCoordinator adoption', () => {
     donor.append('turn/start', { turn: 1 })
     donor.append('assistant/chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'first' } })
     const resumed = ctx.sessions.create(SessionId('resumed'), { seed: [...donor.events], meta: {} })
+    const base = resumed.readLog()
+    const values = vi.fn((from?: number, to?: number) => base.values(from, to))
+    const chunkRuns = vi.fn((from?: number, to?: number) => base.chunkRuns(from, to))
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values,
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => base.valuesOf(types, from, to),
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns,
+      materialize: (from, to) => base.materialize(from, to),
+    }
+    vi.spyOn(resumed, 'readLog').mockReturnValue(tracked)
     await ctx.plugin({
       name: 'fake-telemetry',
       inject: ['sessions'],
@@ -319,6 +333,8 @@ describe('SessionTelemetryCoordinator adoption', () => {
     // Nothing inherited is re-exported; seq 2 is this session's own first
     // write — the end-seed event its constructor appended after the seed.
     expect(ofResumed()).toEqual([2])
+    expect(chunkRuns).toHaveBeenCalledExactlyOnceWith(0, 2)
+    expect(values).toHaveBeenCalledExactlyOnceWith(2, 3)
     // The seed fed the projection: the (turn 1, step 1) first chunk already
     // shipped from the original process, so its continuation is re-dropped…
     resumed.append('assistant/chunk', { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'continuation' } })

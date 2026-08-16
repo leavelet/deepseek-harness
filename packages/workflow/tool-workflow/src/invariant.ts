@@ -6,6 +6,12 @@ import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-inva
 import type {} from './types.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-tool-workflow'
+const WORKFLOW_REPLAY_TYPES = [
+  'tool-workflow/run-start',
+  'tool-workflow/agent-start',
+  'tool-workflow/agent-end',
+  'tool-workflow/run-end',
+] as const
 
 /** Cordis companion plugin name. */
 export const name = 'tool-workflow-invariant'
@@ -135,7 +141,7 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
 
   const seed = (session: Session): WorkflowTrace => {
     const trace: WorkflowTrace = new Map()
-    for (const event of session.events.filter(isWorkflowRecordEvent)) applyEvent(trace, event, fail)
+    for (const event of session.readLog().valuesOf(WORKFLOW_REPLAY_TYPES)) applyEvent(trace, event, fail)
     traces.set(session, trace)
     return trace
   }

@@ -125,7 +125,11 @@ async function executeEventSearch(
   const query = toolInput.normalizeQuery(args.query)
   const range = toolInput.sequenceRange(args.seq_from, args.seq_to)
   if (sessionId === caller.id) {
-    const stepStart = caller.events.findLast(event => event.type === 'step/start')
+    let stepStart: { seq: number } | undefined
+    for (const event of caller.log.reverseValuesOf(['step/start'])) {
+      stepStart = event
+      break
+    }
     if (stepStart === undefined) {
       throw new HarnessError(
         'current-session search requires an active step boundary',

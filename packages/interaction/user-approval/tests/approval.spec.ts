@@ -11,7 +11,7 @@ import ApprovalService, { ApprovalOutcome, ApprovalRequest, effectiveApprovalPol
 
 /**
  * A minimal Agent stand-in — the service only reaches `agent.session.append`
- * and folds `.events`. Seeded inside an open turn by default (request()'s
+ * and `agent.session.readLog()`. Seeded inside an open turn by default (request()'s
  * turn-enclosure precondition); pass `seed` to stage idle/closed logs.
  * Returns the recorded audit appends alongside the fake.
  */
@@ -20,6 +20,12 @@ function fakeAgent(seed: Array<{ type: string }> = [{ type: 'turn/start' }, { ty
   const agent = {
     session: {
       events: seed,
+      readLog: () => ({
+        length: seed.length,
+        values: (from = 0, to = seed.length) => seed.slice(from, to),
+        valuesOf: (types: readonly string[], from = 0, to = seed.length) =>
+          seed.slice(from, to).filter(event => types.includes(event.type)),
+      }),
       append: (type: string, data: Record<string, unknown>) => {
         appended.push({ type, data })
         return { type, data } as unknown as SessionEvent
@@ -165,6 +171,13 @@ describe('ApprovalService.request', () => {
     const agent = {
       session: {
         events: [{ type: 'turn/start' }],
+        readLog: () => ({
+          length: 1,
+          values: () => [{ type: 'turn/start' }],
+          valuesOf: (types: readonly string[]) => types.includes('turn/start')
+            ? [{ type: 'turn/start' }]
+            : [],
+        }),
         append: () => { throw failure },
       },
     } as unknown as Agent

@@ -1,15 +1,17 @@
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { performance } from 'node:perf_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, CallId, createMessage, createToolResultMessage, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import SessionStore, {
   adoptSessionEvent,
   SESSION_FORMAT_VERSION,
   Session,
+  SessionEventFold,
   SessionEvent,
   SessionId,
   snapshotSessionEvent,
 } from '@deepseek-ai/dsh-session'
-import type { CreateSessionOptions, SessionEventType, SessionHeader, SessionSurface, TodoItem } from '@deepseek-ai/dsh-session'
+import type { CreateSessionOptions, SessionEventType, SessionHeader, SessionSurface, StorageRecord, TodoItem } from '@deepseek-ai/dsh-session'
 
 describe('Session', () => {
   it('exposes one stable readonly surface view', () => {
@@ -954,6 +956,90 @@ describe('Session', () => {
     expect(frozenNodes).toBe(depth + 2)
   })
 
+  it('restores packed storage records without changing logical event semantics', () => {
+    const id = SessionId('packed-restore')
+    const row: StorageRecord = {
+      type: 'text-chunks',
+      seq0: 1,
+      time0: 2,
+      data: { turn: 1, step: 1, index: 0, dt: [1, 1], texts: ['a', 'b', 'c'] },
+    }
+    const records: StorageRecord[] = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      row,
+      { type: 'turn/end', seq: 4, time: 5, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+
+    const session = Session.fromRestoreRecords(id, records, [], {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+    })
+
+    expect(session.firstLiveSeq).toBe(5)
+    expect(session.readLog().materialize(0, 5).map(event => event.seq)).toEqual([0, 1, 2, 3, 4])
+    expect(session.readLog().at(2)).toEqual({
+      type: 'assistant/chunk',
+      seq: 2,
+      time: 3,
+      data: { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'b' } },
+    })
+    expect(session.readLog().at(5)).toMatchObject({ type: 'session/end-seed', seq: 5 })
+    expect(Object.isFrozen(row)).toBe(true)
+    expect(Object.isFrozen(row.data)).toBe(true)
+    expect(Object.isFrozen(row.data.texts)).toBe(true)
+  })
+
+  it('cooperatively restores packed records with the same logical result', async () => {
+    const id = SessionId('packed-restore-async')
+    const records: StorageRecord[] = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      {
+        type: 'text-chunks',
+        seq0: 1,
+        time0: 2,
+        data: { turn: 1, step: 1, index: 0, dt: [1], texts: ['a', 'b'] },
+      },
+      { type: 'turn/end', seq: 3, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const now = vi.spyOn(performance, 'now')
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(11)
+      .mockReturnValue(11)
+    let hostTurnAdvanced = false
+    setImmediate(() => { hostTurnAdvanced = true })
+
+    try {
+      const session = await Session.fromRestoreRecordsAsync(id, records, [], {
+        version: SESSION_FORMAT_VERSION,
+        id,
+        createdAt: 1,
+      })
+
+      expect(hostTurnAdvanced).toBe(true)
+      expect(session.firstLiveSeq).toBe(4)
+      expect(session.readLog().materialize(0, 4).map(event => event.seq)).toEqual([0, 1, 2, 3])
+      expect(session.readLog().at(4)).toMatchObject({ type: 'session/end-seed', seq: 4 })
+      expect(Object.keys(records)).toEqual([])
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('rejects a packed restore record whose logical range is not contiguous', () => {
+    const id = SessionId('packed-restore-gap')
+    expect(() => Session.fromRestoreRecords(id, [{
+      type: 'text-chunks',
+      seq0: 1,
+      time0: 1,
+      data: { turn: 1, step: 1, index: 0, dt: [], texts: ['a'] },
+    }], [], {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 1,
+    })).toThrow(/expected 0/)
+  })
+
   it('returns cached frozen event-array snapshots that do not grow after append', () => {
     const session = Session.create(SessionId('events-snapshot'))
     session.append('turn/start', { turn: 1 })
@@ -972,6 +1058,153 @@ describe('Session', () => {
     expect(after).toHaveLength(2)
     expect(after).not.toBe(before)
     expect(session.events).toBe(after)
+  })
+
+  it('captures immutable bounded log cuts with point and range reads', () => {
+    const session = Session.create(SessionId('log-cut'))
+    const first = session.append('turn/start', { turn: 1 })
+    const second = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const cut = session.readLog()
+
+    expect(cut.length).toBe(2)
+    expect(cut.at(0)).toBe(first)
+    expect(cut.at(1)).toBe(second)
+    expect(cut.at(2)).toBeUndefined()
+    expect(cut.at(99)).toBeUndefined()
+    expect([...cut.values()]).toEqual([first, second])
+    expect([...cut.values(1, 2)]).toEqual([second])
+    expect([...cut.reverseValues()]).toEqual([second, first])
+    expect([...cut.reverseValues(0, 1)]).toEqual([first])
+    expect([...cut.reverseValuesOf(['turn/start'])]).toEqual([first])
+    expect([...cut.reverseValuesOf(['turn/end', 'turn/start'])]).toEqual([second, first])
+    expect([...cut.chunkRuns()]).toEqual([])
+
+    const range = cut.materialize(1, 2)
+    expect(range).toEqual([second])
+    expect(Object.isFrozen(range)).toBe(true)
+    expect(() => { (range as SessionEvent[]).push(first) }).toThrow(TypeError)
+
+    session.append('turn/start', { turn: 2 })
+    expect(cut.length).toBe(2)
+    expect(cut.at(2)).toBeUndefined()
+    expect([...cut.values()]).toEqual([first, second])
+    expect(session.readLog().length).toBe(3)
+  })
+
+  it('keeps a captured cut stable while its packed tail row extends', () => {
+    const session = Session.create(SessionId('packed-cut'))
+    session.append('turn/start', { turn: 1 })
+    const chunks = ['a', 'b', 'c'].map(text => session.append('assistant/chunk', {
+      turn: 1,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text },
+    }))
+    const cut = session.readLog()
+
+    session.append('assistant/chunk', {
+      turn: 1,
+      step: 1,
+      chunk: { type: 'text-delta', index: 0, text: 'd' },
+    })
+
+    expect(cut.length).toBe(4)
+    expect([...cut.values()]).toEqual([expect.objectContaining({ type: 'turn/start' }), ...chunks])
+    expect([...cut.valuesOf(['turn/start'])]).toEqual([expect.objectContaining({ type: 'turn/start' })])
+    expect([...cut.valuesOf(['assistant/chunk'], 2, 4)]).toEqual(chunks.slice(1))
+    expect([...cut.chunkRuns(2, 4)]).toEqual([{ from: 2, to: 4, turn: 1, step: 1 }])
+    const decoded = cut.at(3)
+    expect(decoded).toEqual(chunks[2])
+    expect(Object.isFrozen(decoded)).toBe(true)
+    expect(Object.isFrozen(decoded?.data)).toBe(true)
+  })
+
+  it('rejects invalid log-cut points and ranges without clamping', () => {
+    const session = Session.create(SessionId('log-cut-bounds'))
+    session.append('turn/start', { turn: 1 })
+    const cut = session.readLog()
+
+    for (const seq of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => cut.at(seq)).toThrow(/non-negative safe integer/)
+    }
+    for (const range of [
+      [-1, 0],
+      [0.5, 1],
+      [0, 2],
+      [1, 0],
+    ] as const) {
+      expect(() => cut.values(...range)).toThrow(/log range/)
+      expect(() => cut.reverseValues(...range)).toThrow(/log range/)
+      expect(() => cut.valuesOf(['turn/start'], ...range)).toThrow(/log range/)
+      expect(() => cut.reverseValuesOf(['turn/start'], ...range)).toThrow(/log range/)
+      expect(() => cut.chunkRuns(...range)).toThrow(/log range/)
+      expect(() => cut.materialize(...range)).toThrow(/log range/)
+    }
+  })
+
+  it('folds delivered events directly and catches only missed ranges', () => {
+    const session = Session.create(SessionId('event-fold'))
+    const reduced: number[] = []
+    const fold = new SessionEventFold(
+      () => reduced,
+      (state, event) => { state.push(event.seq) },
+      ['turn/start', 'turn/end'],
+    )
+
+    session.append('turn/start', { turn: 1 })
+    expect(fold.read(session)).toEqual([0])
+
+    const second = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const third = session.append('turn/start', { turn: 2 })
+    fold.advance(session, third)
+    expect(reduced).toEqual([0, 1, 2])
+
+    fold.advance(session, second)
+    expect(reduced).toEqual([0, 1, 2])
+  })
+
+  it('leaves a failed fold event retryable', () => {
+    const session = Session.create(SessionId('event-fold-retry'))
+    const event = session.append('turn/start', { turn: 1 })
+    let attempts = 0
+    const reduced: number[] = []
+    const fold = new SessionEventFold(
+      () => reduced,
+      (state, candidate) => {
+        attempts += 1
+        if (attempts === 1) throw new Error('injected fold failure')
+        state.push(candidate.seq)
+      },
+      ['turn/start'],
+    )
+
+    expect(() => fold.read(session)).toThrow('injected fold failure')
+    fold.advance(session, event)
+    expect(reduced).toEqual([0])
+    expect(attempts).toBe(2)
+  })
+
+  it('skips unselected packed event runs while advancing the fold watermark', () => {
+    const session = Session.create(SessionId('event-fold-types'))
+    const reduced: number[] = []
+    const fold = new SessionEventFold(
+      () => reduced,
+      (state, event) => { state.push(event.seq) },
+      ['turn/start', 'turn/end'],
+    )
+
+    session.append('turn/start', { turn: 1 })
+    for (const text of ['a', 'b', 'c', 'd']) {
+      session.append('assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta', index: 0, text },
+      })
+    }
+    expect(fold.read(session)).toEqual([0])
+
+    const end = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    fold.advance(session, end)
+    expect(reduced).toEqual([0, 5])
   })
 
   it('detaches and freezes an explicitly supplied session header', () => {

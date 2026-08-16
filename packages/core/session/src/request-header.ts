@@ -62,7 +62,7 @@ export function headerEquals(a: EpochHeader, b: EpochHeader): boolean {
  * @param from - a previously folded state to continue from.
  * @returns the latest canonical header, or undefined when none exists yet.
  */
-export function foldRequestHeader(events: readonly SessionEvent[], from?: EpochHeader): EpochHeader | undefined {
+export function foldRequestHeader(events: Iterable<SessionEvent>, from?: EpochHeader): EpochHeader | undefined {
   let state = from
   for (const event of events) {
     if (event.type === 'request/header') state = canonicalHeader(event.data.header)

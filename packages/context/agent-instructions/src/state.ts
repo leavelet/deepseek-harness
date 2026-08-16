@@ -137,14 +137,18 @@ function visibleInstructionChanges(
   agent: Agent,
   authorityMessages: readonly UserMessage[],
 ): Map<string, AgentInstructionChange> {
-  const visibleSeqs = new Set(agent.session.surface.nodes)
+  const log = agent.session.readLog()
   const visible = new Map<string, AgentInstructionChange>()
-  for (const [seq, event] of agent.session.events.entries()) {
+  // Preserve the previous raw-log ordering while visiting only current surface
+  // nodes; replacements can place a newer seq before an older retained node.
+  for (const seq of agent.session.surface.nodes.toSorted((left, right) => left - right)) {
+    const event = log.at(seq)
+    if (event === undefined) {
+      throw new Error(`agent-instructions: surface seq ${String(seq)} has no session event`)
+    }
     if (event.type !== 'user/message' || !isWorkspaceContextSource(event.data.source)) continue
     const changes = workspaceInstructionChanges(event.data.source)
-    for (const change of changes) {
-      if (visibleSeqs.has(seq)) visible.set(change.scope, change)
-    }
+    for (const change of changes) visible.set(change.scope, change)
   }
   for (const message of authorityMessages) {
     if (!isWorkspaceContextSource(message.source)) continue

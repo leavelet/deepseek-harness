@@ -16,7 +16,7 @@ import type {
   UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId, SessionLogCut } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import type { RpcRequest } from '@deepseek-ai/dsh-host-apiproxy/api/rpc'
@@ -254,10 +254,27 @@ describe('Web session model selection', () => {
       }],
     } as never)
 
+    const base = agent.session.readLog()
+    const reverseValues = vi.fn((from?: number, to?: number) => base.reverseValues(from, to))
+    const materialize = vi.fn((from?: number, to?: number) => base.materialize(from, to))
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values: (from, to) => base.values(from, to),
+      reverseValues,
+      valuesOf: (types, from, to) => base.valuesOf(types, from, to),
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize,
+    }
+    vi.spyOn(agent.session, 'readLog').mockReturnValue(tracked)
+    const eventsSnapshot = vi.spyOn(agent.session, 'events', 'get')
+
     const allowed = await api.sessions.attachment(request({
       sessionId, attachmentId: 'att-authorized' as never,
     }))
     expect(allowed.result).toMatchObject({ ok: true, value: { attachment: ref, data: 'AQI=' } })
+    expect(reverseValues).not.toHaveBeenCalled()
     const denied = await api.sessions.attachment(request({
       sessionId, attachmentId: 'att-other' as never,
     }))
@@ -266,6 +283,9 @@ describe('Web session model selection', () => {
       error: { code: 'attachment-error', details: { reason: 'ATTACHMENT_NOT_REFERENCED' } },
     })
     expect(readImage).toHaveBeenCalledOnce()
+    expect(reverseValues).toHaveBeenCalledOnce()
+    expect(materialize).not.toHaveBeenCalled()
+    expect(eventsSnapshot).not.toHaveBeenCalled()
     await ctx.fiber.dispose()
   })
   it('groups successful providers and leaves an unlisted current selection out of the catalog', async () => {

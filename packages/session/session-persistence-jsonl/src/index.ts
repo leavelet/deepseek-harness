@@ -17,13 +17,14 @@ import { randomBytes } from 'node:crypto'
 import {
   DEFAULT_PREPARED_SESSION_CACHE_SIZE, DEFAULT_WRITE_BATCH_MAX_DELAY_MS, MAX_WRITE_BATCH_DELAY_MS,
   SessionPersistence, SessionPersistenceRevision, PersistenceCoordinator, SessionFormatUnsupportedError,
-  type PersistenceBackend, type SessionLocation, type SessionPersistenceSnapshot,
+  type PackedStoredLog, type PersistenceBackend, type SessionLocation, type SessionPersistenceSnapshot,
   type SessionInspection, type SessionPersistenceRevision as PersistenceRevision, type SessionRawArtifact,
   type StoredPrefix,
 } from '@deepseek-ai/dsh-session-persistence'
-import type { SessionEvent, SessionId, SessionHeader, SessionPreparation } from '@deepseek-ai/dsh-session'
+import { storageRecordsValues } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionHeader, SessionPreparation, StorageRecord } from '@deepseek-ai/dsh-session'
 import {
-  encodeSegment, eventLines, logPath, logSuffix, parseHeaderMeta, projectDir, scanLog, sessionDir,
+  encodeSegment, eventLines, logPath, logSuffix, parseHeaderMeta, projectDir, sessionDir,
   SessionLogScanner, toHeaderLine,
   type JsonlCompression,
 } from './format.ts'
@@ -37,11 +38,37 @@ export type { JsonlCompression } from './format.ts'
 const DEFAULT_PACK_CHUNKS = true
 const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
 /**
- * Internal scheduling constant, not deployment configuration: balance
- * frame-boundary event-loop yields against `setImmediate` overhead. One frame
- * remains an indivisible synchronous decode.
+ * Internal scheduling constants, not deployment configuration: bound cold-read
+ * host-thread occupancy while keeping decoder and `setImmediate` overhead low.
+ * Native decoding of one frame remains indivisible; JSONL scanning does not.
  */
-const ZSTD_DECODE_YIELD_INTERVAL_MS = 500
+const READ_YIELD_INTERVAL_MS = 10
+const JSONL_SCAN_SLICE_BYTES = 1024 * 1024
+
+interface JsonlScanSchedule {
+  yieldDeadline: number
+}
+
+/** Feed decoded JSONL bytes through bounded host-thread slices. */
+async function scanJsonlSlices(
+  scanner: SessionLogScanner,
+  plaintext: Buffer,
+  schedule: JsonlScanSchedule,
+  hasMoreInput: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  for (let offset = 0; offset < plaintext.length;) {
+    const end = Math.min(plaintext.length, offset + JSONL_SCAN_SLICE_BYTES)
+    scanner.write(plaintext.subarray(offset, end))
+    offset = end
+    if ((offset < plaintext.length || hasMoreInput)
+      && performance.now() >= schedule.yieldDeadline) {
+      await scheduler.yield()
+      signal?.throwIfAborted()
+      schedule.yieldDeadline = performance.now() + READ_YIELD_INTERVAL_MS
+    }
+  }
+}
 
 /** Assert that the independently decodable first frame contains only the header record. */
 function assertZstdHeaderFrame(plaintext: Buffer): void {
@@ -85,7 +112,13 @@ export interface Config {
 /** Opaque coordinator token for replacing bytes recovered from a torn frame. */
 interface JsonlTornMarker {
   truncateTo: number
-  recoveredEvents: SessionEvent[]
+  recoveredRecords: StorageRecord[]
+}
+
+interface JsonlReadPrefix {
+  meta: SessionHeader
+  log: PackedStoredLog
+  tornMarker?: JsonlTornMarker
 }
 
 interface FileRevisionIdentity {
@@ -313,21 +346,12 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     signal?: AbortSignal,
   ): Promise<StoredPrefix<JsonlTornMarker>> {
     const { buffer, revision } = await this.readStableFile(path, signal)
-    let prefix: Omit<StoredPrefix<JsonlTornMarker>, 'revision'>
+    let prefix: JsonlReadPrefix
     try {
       if (this.compression === 'zstd') {
         prefix = await this.readZstdPrefix(buffer, signal)
       } else {
-        signal?.throwIfAborted()
-        const { meta, events, committedBytes } = scanLog(buffer)
-        signal?.throwIfAborted()
-        prefix = {
-          meta,
-          events,
-          ...committedBytes < buffer.byteLength
-            ? { tornMarker: { truncateTo: committedBytes, recoveredEvents: [] } }
-            : {},
-        }
+        prefix = await this.readPlaintextPrefix(buffer, signal)
       }
     } catch (error: unknown) {
       // A parse-time format refusal predates any SessionHeader, so the
@@ -344,18 +368,40 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     return { ...prefix, revision }
   }
 
+  /** Scan one plaintext artifact cooperatively with the compressed read path. */
+  private async readPlaintextPrefix(
+    buffer: Buffer,
+    signal?: AbortSignal,
+  ): Promise<JsonlReadPrefix> {
+    signal?.throwIfAborted()
+    const headerEnd = buffer.indexOf(0x0A)
+    if (headerEnd === -1) throw new Error('empty or header-less session log')
+    const scanner = new SessionLogScanner(buffer.subarray(0, headerEnd + 1))
+    const schedule = { yieldDeadline: performance.now() + READ_YIELD_INTERVAL_MS }
+    await scanJsonlSlices(scanner, buffer.subarray(headerEnd + 1), schedule, false, signal)
+    signal?.throwIfAborted()
+    const scanned = scanner.finish()
+    return {
+      meta: scanned.meta,
+      log: { kind: 'packed', records: scanned.records, eventCount: scanned.eventCount },
+      ...scanned.committedBytes < buffer.byteLength
+        ? { tornMarker: { truncateTo: scanned.committedBytes, recoveredRecords: [] } }
+        : {},
+    }
+  }
+
   /** Decode complete frames and retain complete JSONL records from a torn final frame. */
   private async readZstdPrefix(
     buffer: Buffer,
     signal?: AbortSignal,
-  ): Promise<Omit<StoredPrefix<JsonlTornMarker>, 'revision'>> {
+  ): Promise<JsonlReadPrefix> {
     signal?.throwIfAborted()
     const { frames, tornStart } = scanZstdFrames(buffer)
     signal?.throwIfAborted()
     if (frames.length === 0) throw new Error('empty or header-less Zstandard session log')
 
     const decoder = createZstdFrameDecoder()
-    let yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS
+    const schedule = { yieldDeadline: performance.now() + READ_YIELD_INTERVAL_MS }
     try {
       const decodedFrames = decoder.decode(buffer, frames)
       signal?.throwIfAborted()
@@ -369,13 +415,8 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
       let remainingFrames = frames.length - 1
       for (const plaintext of decodedFrames) {
         signal?.throwIfAborted()
-        scanner.write(plaintext)
         remainingFrames -= 1
-        if (remainingFrames > 0 && performance.now() >= yieldDeadline) {
-          await scheduler.yield()
-          signal?.throwIfAborted()
-          yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS
-        }
+        await scanJsonlSlices(scanner, plaintext, schedule, remainingFrames > 0, signal)
       }
       signal?.throwIfAborted()
       const complete = scanner.checkpoint()
@@ -384,7 +425,10 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
       }
       if (tornStart === undefined) {
         const prefix = scanner.finish()
-        return { meta: prefix.meta, events: prefix.events }
+        return {
+          meta: prefix.meta,
+          log: { kind: 'packed', records: prefix.records, eventCount: prefix.eventCount },
+        }
       }
 
       let recoveredPlaintext: Buffer = Buffer.alloc(0)
@@ -398,15 +442,19 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         // emit any plaintext; the complete prior frames remain recoverable.
       }
       signal?.throwIfAborted()
-      scanner.write(recoveredPlaintext)
+      await scanJsonlSlices(scanner, recoveredPlaintext, schedule, false, signal)
       const recoveredPrefix = scanner.finish()
       signal?.throwIfAborted()
       return {
         meta: recoveredPrefix.meta,
-        events: recoveredPrefix.events,
+        log: {
+          kind: 'packed',
+          records: recoveredPrefix.records,
+          eventCount: recoveredPrefix.eventCount,
+        },
         tornMarker: {
           truncateTo: tornStart,
-          recoveredEvents: recoveredPrefix.events.slice(complete.eventCount),
+          recoveredRecords: structuredClone(recoveredPrefix.records.slice(complete.recordCount)),
         },
       }
     } catch (error) {
@@ -439,7 +487,10 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     closers: readonly SessionEvent[],
   ): Promise<void> {
     if (tornMarker !== undefined) await this.repair(meta, tornMarker.truncateTo)
-    const repairedEvents = [...(tornMarker?.recoveredEvents ?? []), ...closers]
+    const recoveredEvents = tornMarker === undefined
+      ? []
+      : [...storageRecordsValues(tornMarker.recoveredRecords)]
+    const repairedEvents = [...recoveredEvents, ...closers]
     if (repairedEvents.length > 0) await this.appendLines(meta, repairedEvents)
   }
 

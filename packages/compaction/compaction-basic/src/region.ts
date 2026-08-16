@@ -19,6 +19,7 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { frameSummary } from './summarizer.ts'
@@ -66,6 +67,29 @@ interface CompactionEntryState {
   readonly unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
   readonly latestEndSeedSeq: number | undefined
 }
+
+/** Incremental entry-state fold for one live or restored Session object. */
+interface CachedCompactionEntryState {
+  openTurn: number | null
+  unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
+  latestEndSeedSeq: number | undefined
+}
+
+const compactionEntryStates = new SessionEventFold<CachedCompactionEntryState>(
+  () => ({
+    openTurn: null,
+    unmatchedCompactionStart: undefined,
+    latestEndSeedSeq: undefined,
+  }),
+  (state, event) => {
+    if (event.type === 'turn/start') state.openTurn = event.data.turn
+    else if (event.type === 'turn/end') state.openTurn = null
+    else if (event.type === 'compaction/start') state.unmatchedCompactionStart = event
+    else if (event.type === 'compaction/end') state.unmatchedCompactionStart = undefined
+    else if (event.type === 'session/end-seed') state.latestEndSeedSeq = event.seq
+  },
+  ['turn/start', 'turn/end', 'compaction/start', 'compaction/end', 'session/end-seed'],
+)
 
 /**
  * Rejects a summary whose replacement boundaries are no longer the ones it was
@@ -160,7 +184,7 @@ export async function compactSurfaceRegion(
 ): Promise<CompactionResult> {
   if (options.owner === null) signal?.throwIfAborted()
   const selection = validateSurfaceRegion(session, start, end)
-  const entryState = inspectCompactionEntryState(session.events)
+  const entryState = inspectCompactionEntryState(session)
   assertCompactionInactive(
     entryState.unmatchedCompactionStart,
     entryState.latestEndSeedSeq,
@@ -303,7 +327,7 @@ function assertCompactionInactive(
  * @param stage - operation label included in the busy diagnostic.
  */
 export function assertNoActiveCompaction(session: Session, stage: string): void {
-  const entryState = inspectCompactionEntryState(session.events)
+  const entryState = inspectCompactionEntryState(session)
   assertCompactionInactive(
     entryState.unmatchedCompactionStart,
     entryState.latestEndSeedSeq,
@@ -500,11 +524,11 @@ function buildSummarizationInput(
   shadowedSeqs: readonly number[],
 ): SummarizationInput {
   const header = session.requestHeader()
-  const events = session.events
+  const log = session.readLog()
   const regionMessages = shadowedSeqs
     // shadowedSeqs are current surface seqs, so each is a valid log index.
     // oxlint-disable-next-line typescript/no-non-null-assertion
-    .map(seq => session.deriveEventMessage(events[seq]!))
+    .map(seq => session.deriveEventMessage(log.at(seq)!))
     .filter((message): message is Message => message !== null)
   return {
     ...header?.system === undefined ? {} : { system: header.system },
@@ -513,38 +537,12 @@ function buildSummarizationInput(
   }
 }
 
-/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state independently. */
-function inspectCompactionEntryState(events: readonly SessionEvent[]): CompactionEntryState {
-  let openTurn: number | null = null
-  let openTurnStateKnown = false
-  let unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
-  let compactionEntryStateKnown = false
-  let latestEndSeedSeq: number | undefined
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    const event = events[index]!
-    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
-      latestEndSeedSeq = event.seq
-    }
-    if (!compactionEntryStateKnown) {
-      if (event.type === 'compaction/start') {
-        unmatchedCompactionStart = event
-        compactionEntryStateKnown = true
-      } else if (event.type === 'compaction/end') {
-        compactionEntryStateKnown = true
-      }
-    }
-    if (!openTurnStateKnown) {
-      if (event.type === 'turn/start') {
-        openTurn = event.data.turn
-        openTurnStateKnown = true
-      } else if (event.type === 'turn/end') {
-        openTurnStateKnown = true
-      }
-    }
-    if (openTurnStateKnown
-      && compactionEntryStateKnown
-      && latestEndSeedSeq !== undefined) break
+/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state incrementally. */
+function inspectCompactionEntryState(session: Session): CompactionEntryState {
+  const state = compactionEntryStates.read(session)
+  return {
+    openTurn: state.openTurn,
+    unmatchedCompactionStart: state.unmatchedCompactionStart,
+    latestEndSeedSeq: state.latestEndSeedSeq,
   }
-  return { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
 }

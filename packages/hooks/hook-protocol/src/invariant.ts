@@ -6,6 +6,7 @@ import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-inva
 import type {} from './types.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-hook-protocol'
+const HOOK_REPLAY_TYPES = ['turn/start', 'turn/end', 'hook/invoked', 'hook/result'] as const
 
 /** Cordis companion plugin name. */
 export const name = 'hook-protocol-invariant'
@@ -74,7 +75,7 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   const seed = (session: Session): HookTrace => {
     const trace: HookTrace = { openTurn: null, pending: new Map() }
     traces.set(session, trace)
-    for (const event of session.events) {
+    for (const event of session.readLog().valuesOf(HOOK_REPLAY_TYPES)) {
       if (event.type === 'turn/start') trace.openTurn = event.data.turn
       else if (event.type === 'turn/end') trace.openTurn = null
       const transition = validateHookEvent(trace, event, fail)

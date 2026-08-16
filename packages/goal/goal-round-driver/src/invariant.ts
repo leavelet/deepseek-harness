@@ -8,6 +8,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { renderGoalRoundPrompt } from './prompt.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-goal-round-driver'
+const GOAL_REPLAY_TYPES = ['goal/change', 'user/message'] as const
 
 /** Cordis companion plugin name. */
 export const name = 'goal-round-driver-invariant'
@@ -15,7 +16,7 @@ export const name = 'goal-round-driver-invariant'
 export const inject = ['invariants']
 
 /** Attribute strict goal-fold failures to this companion's reconstruction. */
-function foldChecked(events: readonly SessionEvent[], fail: InvariantFailure): FoldedGoal {
+function foldChecked(events: Iterable<SessionEvent>, fail: InvariantFailure): FoldedGoal {
   try {
     return foldGoal(events)
   } catch (error: unknown) {
@@ -44,7 +45,7 @@ function goalView(folded: FoldedGoal, source: GoalMessageSource, fail: Invariant
 
 /** Validate one package-owned continuation message against its durable prefix. */
 function validateEvent(
-  prior: readonly SessionEvent[],
+  prior: Iterable<SessionEvent>,
   event: SessionEvent,
   fail: InvariantFailure,
 ): void {
@@ -60,17 +61,16 @@ function validateEvent(
 /** Check existing sessions and every candidate event before Session publishes it. */
 const install: InvariantInstaller = Object.assign((ctx: Context, fail: InvariantFailure) => {
   for (const session of ctx.sessions.list()) {
-    const prior: SessionEvent[] = []
-    for (const event of session.events) {
-      validateEvent(prior, event, fail)
-      prior.push(event)
+    const log = session.readLog()
+    for (const event of log.valuesOf(['user/message'])) {
+      validateEvent(log.valuesOf(GOAL_REPLAY_TYPES, 0, event.seq), event, fail)
     }
   }
   /* jscpd:ignore-start -- package companions share dispatch and registration plumbing */
   ctx.on('internal/dispatch', (_mode, eventName, args) => {
     if (eventName !== 'session/event') return
     const [session, event] = args as [Session, SessionEvent]
-    validateEvent(session.events, event, fail)
+    validateEvent(session.readLog().valuesOf(GOAL_REPLAY_TYPES), event, fail)
   }, { global: true })
 }, { inject: ['sessions'] })
 

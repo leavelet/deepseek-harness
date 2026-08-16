@@ -198,10 +198,13 @@ export const toolEventViewSchema = z.discriminatedUnion('for', [
   z.object({ for: z.literal('result'), view: z.looseObject({ card: z.string() }) }),
 ]) as unknown as z.ZodType<ToolEventView>
 
-/** One session.history item: the session event plus its optional host-computed tool view. */
+/** One session.history item with its represented seq span and optional tool view. */
 export const historyEntrySchema: z.ZodType<Wire<HistoryEntry>> = z.object({
+  firstSeq: z.number().int().nonnegative().optional(),
   event: sessionEventSchema,
   view: toolEventViewSchema.optional(),
+}).refine(entry => entry.firstSeq === undefined || entry.firstSeq <= entry.event.seq, {
+  message: 'history entry firstSeq must not exceed event.seq',
 }) as unknown as z.ZodType<Wire<HistoryEntry>>
 
 /**

@@ -46,6 +46,7 @@ ProjectionDefinition<'subagentTiming', TimingState> = {
   key: 'subagentTiming',
   schema: projectionSchema,
   init: () => ({ descriptorSeen: false, settledMs: 0 }),
+  eventTypes: ['turn/start', 'subagent/descriptor', 'turn/end'],
   apply: (state, event) => {
     if (event.type === 'turn/start') {
       return state.descriptorSeen
@@ -75,14 +76,13 @@ ProjectionDefinition<'subagentTiming', TimingState> = {
         settledMs: state.settledMs + Math.max(0, event.time - active.since),
       }
     }
-    if (state.active === undefined) return state
-    return { ...state, active: { ...state.active, through: event.time } }
+    return state
   },
   view: state => ({
     settledMs: state.settledMs,
     ...(state.active === undefined ? {} : { active: state.active }),
   }),
-  stateVersion: 2,
+  stateVersion: 3,
 }
 
 interface IdentityState {
@@ -144,6 +144,7 @@ ProjectionDefinition<'subagent', IdentityState> = {
   key: 'subagent',
   schema: identitySchema,
   init: () => ({}),
+  eventTypes: ['subagent/descriptor'],
   apply: (state, event) => {
     if (event.type !== 'subagent/descriptor') return state
     const identity = descriptorIdentity(event)

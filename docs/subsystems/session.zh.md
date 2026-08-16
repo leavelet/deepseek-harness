@@ -356,6 +356,105 @@ interface SurfaceFoldResult {
 }
 ```
 
+## 稳定日志切片
+
+`Session.readLog()` 无需展开完整日志即可捕获一个不可变的逻辑前缀。点读取、有界正向／反向迭代器、事件类型索引和分片连续段摘要都不会在数组层面分配内存；只有确实需要冻结数组的消费方才显式调用 `materialize()`。后续 append 会创建新切片，既不改变早先切片的长度，也不改变其中的逻辑事件。
+
+```ts type-equiv
+/** One contiguous assistant-chunk interval sharing a turn and step. */
+interface SessionChunkRun {
+  /** Inclusive first logical event sequence. */
+  readonly from: number
+  /** Exclusive logical event sequence. */
+  readonly to: number
+  /** Owning turn carried by every chunk in the interval. */
+  readonly turn: number
+  /** Owning step carried by every chunk in the interval. */
+  readonly step: number
+}
+```
+
+```ts type-equiv
+/**
+ * Immutable view of one captured prefix of a Session log.
+ *
+ * The cut does not grow after later appends. Point reads and iterators do not
+ * allocate an event array; callers that require one request it explicitly with
+ * {@link SessionLogCut.materialize}.
+ */
+interface SessionLogCut {
+  /** Number of events visible through this cut. */
+  readonly length: number
+
+  /**
+   * Read one event by sequence number.
+   * @param seq - non-negative safe integer sequence number.
+   * @returns the event, or `undefined` when `seq` is beyond this cut.
+   */
+  at(seq: number): SessionEvent | undefined
+
+  /**
+   * Iterate a half-open event range in ascending sequence order.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  values(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate a half-open event range in descending sequence order.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  reverseValues(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate selected event types in ascending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  valuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate selected event types in descending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  reverseValuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate contiguous assistant-chunk intervals without materializing their
+   * payload events. Adjacent chunks with the same turn and step form one run.
+   * Consumers that need chunk payloads must use {@link valuesOf} instead.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns immutable run summaries in ascending sequence order.
+   */
+  chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun>
+
+  /**
+   * Materialize a half-open event range as a frozen array.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns a frozen array containing only the selected events.
+   */
+  materialize(from?: number, to?: number): readonly SessionEvent[]
+}
+```
+
 ## `Session` 公共 API
 
 去除方法体的声明与源码中的普通类保持同步，覆盖其脱离态工厂、状态访问器、append 方法和历史投影。存储操作仍由生成的 [`ctx.sessions` 小节](#ctxsessions--sessionstore)记录。
@@ -426,6 +525,44 @@ declare class Session {
    */
   static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader): Session;
   /**
+   * Restore a detached session by taking ownership of validated storage
+   * records. Packed chunk rows remain packed while Session revalidates their
+   * encoding, logical sequence range, and the surrounding event stream.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical events appended after the records, such as
+   * deterministic crash-recovery closers.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static fromRestoreRecords(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Session;
+  /**
+   * Restore parser-owned storage records without monopolizing the host event
+   * loop. The result is identical to {@link fromRestoreRecords}; only the
+   * unpublished construction phase yields between bounded record batches.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical recovery events appended after the records.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static async fromRestoreRecordsAsync(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Promise<Session>;
+  /**
+   * Capture the current log end without materializing an event array.
+   * @returns an immutable point/range reader that does not grow after append.
+   */
+  readLog(): SessionLogCut;
+  /**
    * An immutable snapshot of the append-only event log. The snapshot is reused
    * until the next append; a previously returned array does not grow later.
    * Events and their nested data are deep-frozen at acceptance, so neither a
@@ -478,8 +615,9 @@ declare class Session {
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The live, incrementally-maintained
-   * form of `foldRequestHeader(session.events)`: each header event is folded
-   * once, when first seen, so a per-step read costs O(new events).
+   * form of folding `session.readLog().valuesOf(['request/header'])`: each
+   * header event is folded once, when first seen, so a per-step read costs
+   * O(new events).
    * @returns the folded header, or undefined when no header event exists yet.
    */
   requestHeader(): EpochHeader | undefined;
@@ -517,6 +655,12 @@ declare class Session {
   deriveEventMessage(event: SessionEvent): Message | null;
 }
 ```
+
+`Session` 将物理存储保持为私有实现。符合条件的连续 `assistant/chunk` delta 共用打包记录，但所有公共读取仍会看到带原始连续 seq 与时间戳的不可变逻辑 `SessionEvent`。紧凑的逐类型连续区间索引使按类型读取的消费方能够跳过无关打包行。`session.events` 继续作为完整冻结数组的兼容接口，因此每次 append 后首次访问它时都会显式完整实体化。
+
+持久化通过 `fromRestoreRecordsAsync()` 恢复由解析器独占的记录：打包行继续保持打包状态；所有权移交后立即释放已接纳的解析器槽位；未发布恢复过程在有界 CPU 区间之间让出执行权。已经自行管理调度的调用方仍可使用同步兼容接口 `fromRestoreRecords()`。
+
+`SessionEventFold<State>` 是插件根据少量事件类型派生实时状态时使用的共享折叠辅助类。它惰性初始化，直接从已提交的 `session/event` 通知前进，只回放遗漏的选定类型前缀，并且只在 reducer 成功返回后推进水位线。reducer 抛出异常时，必须让可变状态保持可重试。
 
 ## 派生历史：`deriveMessages()` 与 `deriveEventMessage()`
 
@@ -602,7 +746,7 @@ interface TurnEndReasonMap {
 
 ## 持久性约定
 
-持久化后端依赖的约定如下：持久日志无损保存每个事件，**包括** `assistant/chunk`；`seq` 必须连续，因此不能从规范日志中过滤分片。后端可以为事件批次选择自己的存储编码，只要 `load` 返回与追加时完全一致的事件即可（JSONL 后端默认启用的打包分片行就是此类编码；见 [persistence.md](persistence.md)）。所有 `event.data` 都必须可序列化为 JSON；`Session.append` 会从源头强制这一要求（遇到不可序列化数据时抛出），因此错误事件绝不会进入日志，`session.events` 始终与后端可持久化的内容一致。新增会携带不可序列化数据、破坏核心执行嵌套或违反事件所有方声明关系的事件类型，都会构成磁盘格式的破坏性变更。
+持久化后端依赖的约定如下：持久日志无损保存每个事件，**包括** `assistant/chunk`；`seq` 必须连续，因此不能从规范日志中过滤分片。后端可以为事件批次选择自己的存储编码，只要逻辑读取能重建与追加时完全一致的事件即可（JSONL 后端默认启用的打包分片行就是此类编码；见 [persistence.md](persistence.md)）。所有 `event.data` 都必须可序列化为 JSON；`Session.append` 会从源头强制这一要求，因此错误事件绝不会进入日志，`session.readLog()` 始终暴露与后端可持久化内容完全一致的逻辑日志。`session.events` 是同一逻辑日志显式实体化出的完整数组。新增会携带不可序列化数据、破坏核心执行嵌套或违反事件所有方声明关系的事件类型，都会构成磁盘格式的破坏性变更。
 
 消费此约定的后端见 [persistence.md](persistence.md)。
 
@@ -748,7 +892,7 @@ fork(source: SessionForkSource, boundary?: number, childSessionId?: SessionId): 
 
 Types: [CreateSessionOptions](persistence.md) · [PrepareSessionOptions](persistence.md) · [SessionId](core.md)
 
-Source: [`packages/core/session/src/index.ts:792`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:1344`](../../packages/core/session/src/index.ts)
 
 <a id="session-events"></a>
 
@@ -777,7 +921,7 @@ Creation announcement during session publication. A synchronous throw vetoes and
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:54`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:79`](../../packages/core/session/src/index.ts)
 
 <a id="sessiondisposed--emit"></a>
 
@@ -800,7 +944,7 @@ Emitted once when an announced session leaves the store, including publication r
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:64`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:89`](../../packages/core/session/src/index.ts)
 
 <a id="sessionevent--emit"></a>
 
@@ -825,7 +969,7 @@ Post-commit, fire-and-forget append feed. The listener snapshot resolves before 
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:76`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:101`](../../packages/core/session/src/index.ts)
 
 <a id="sessionflush--parallel"></a>
 
@@ -847,5 +991,5 @@ Awaited parallel durability checkpoint: every listener runs and the caller await
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:85`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:110`](../../packages/core/session/src/index.ts)
 <!-- END GENERATED cordis-surface -->

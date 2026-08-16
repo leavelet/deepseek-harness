@@ -9,6 +9,7 @@ import { z as zod } from 'zod'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import { assertNever, deepFreeze, isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type {
   Session,
   SessionEvent,
@@ -158,6 +159,18 @@ export interface SessionTitleProvider {
   generate(request: SessionTitleProviderRequest): Promise<SessionTitleProviderResult>
 }
 
+/** Project one eligible human prompt without retaining its full event. */
+function titleUserMessage(event: SessionEvent): SessionTitleUserMessage | undefined {
+  if (event.type !== 'user/message' || event.data.source.kind !== 'user') return undefined
+  const content = event.data.content
+  const text = content
+    .filter((block): block is Extract<(typeof content)[number], { type: 'text' }> => block.type === 'text')
+    .map(block => block.text)
+    .join('\n')
+  if (normalizeSessionTitle(text, Number.MAX_SAFE_INTEGER).length === 0) return undefined
+  return deepFreeze({ seq: event.seq, text })
+}
+
 /**
  * Collect human text-bearing user messages in log order.
  * @param events - session log or persisted replay.
@@ -171,16 +184,21 @@ export function collectSessionTitleMessages(
   const messages: SessionTitleUserMessage[] = []
   for (const event of events) {
     if (throughSeq !== undefined && event.seq > throughSeq) break
-    if (event.type !== 'user/message' || event.data.source.kind !== 'user') continue
-    const content = event.data.content
-    const text = content
-      .filter((block): block is Extract<(typeof content)[number], { type: 'text' }> => block.type === 'text')
-      .map(block => block.text)
-      .join('\n')
-    if (normalizeSessionTitle(text, Number.MAX_SAFE_INTEGER).length === 0) continue
-    messages.push({ seq: event.seq, text })
+    const message = titleUserMessage(event)
+    if (message !== undefined) messages.push(message)
   }
   return messages
+}
+
+/** Build the detached public snapshot for one logged title event. */
+function titleSnapshot(event: SessionEvent<'session/title'>): SessionTitleSnapshot {
+  return deepFreeze({
+    title: event.data.title,
+    messageSeqs: [...event.data.messageSeqs],
+    source: copySessionTitleSource(event.data.source),
+    eventSeq: event.seq,
+    updatedAt: event.time,
+  })
 }
 
 /**
@@ -191,13 +209,7 @@ export function collectSessionTitleMessages(
 export function foldSessionTitle(events: readonly SessionEvent[]): SessionTitleSnapshot | undefined {
   const event = events.findLast(item => item.type === 'session/title')
   if (event === undefined) return undefined
-  return deepFreeze({
-    title: event.data.title,
-    messageSeqs: [...event.data.messageSeqs],
-    source: copySessionTitleSource(event.data.source),
-    eventSeq: event.seq,
-    updatedAt: event.time,
-  })
+  return titleSnapshot(event)
 }
 
 /** Defensive copy of a logged title source (the snapshot must not alias log-owned objects). */
@@ -250,6 +262,12 @@ interface SessionTitleWorkState {
   active?: ActiveProviderWork
 }
 
+/** Minimal replay state for synchronous title and prompt reads. */
+interface SessionTitleReadState {
+  title: SessionTitleSnapshot | undefined
+  messages: SessionTitleUserMessage[]
+}
+
 /** Validate one positive integer configuration field. */
 function assertPositiveInteger(name: keyof Config, value: number): void {
   if (!Number.isInteger(value) || value <= 0) {
@@ -270,6 +288,15 @@ export class SessionTitleService extends Service {
   private readonly ownerFiber: Fiber
   private registration: ProviderRegistration | undefined
   private readonly work = new Map<Session, SessionTitleWorkState>()
+  private readonly reads = new SessionEventFold<SessionTitleReadState>(
+    () => ({ title: undefined, messages: [] }),
+    (state, event) => {
+      const message = titleUserMessage(event)
+      if (message !== undefined) state.messages.push(message)
+      if (event.type === 'session/title') state.title = titleSnapshot(event)
+    },
+    ['user/message', 'session/title'],
+  )
   private readonly lifetime = new AbortController()
   private readonly inFlight = new Set<Promise<unknown>>()
 
@@ -310,6 +337,7 @@ export class SessionTitleService extends Service {
         key: 'title',
         schema: zod.union([zod.string().min(1), zod.null()]),
         init: () => null,
+        eventTypes: ['session/title'],
         apply: (state, event) => (event.type === 'session/title' ? event.data.title : state),
         view: state => state,
         stateVersion: 1,
@@ -317,6 +345,7 @@ export class SessionTitleService extends Service {
     })
 
     ctx.on('session/event', (session, event) => {
+      this.reads.advance(session, event)
       switch (event.type) {
         case 'user/message':
           this.onUserMessage(session, event)
@@ -346,7 +375,7 @@ export class SessionTitleService extends Service {
    * @returns latest title snapshot, or `undefined` before eligible input.
    */
   get(session: Session): SessionTitleSnapshot | undefined {
-    return foldSessionTitle(session.events)
+    return this.readStateFor(session).title
   }
 
   /**
@@ -396,7 +425,7 @@ export class SessionTitleService extends Service {
       throw new Error(`session "${session.id}" is not live in this store`)
     }
     const registration = this.registration
-    const messages = collectSessionTitleMessages(session.events)
+    const messages = this.messagesThrough(this.readStateFor(session))
     const latest = messages.at(-1)
     if (registration === undefined || registration.closing || latest === undefined) {
       // Explicit refresh is the unpin even without a provider: a standing
@@ -461,14 +490,15 @@ export class SessionTitleService extends Service {
   /** Schedule fallback creation and any provider cadence for one eligible event. */
   private onUserMessage(session: Session, event: Extract<SessionEvent, { type: 'user/message' }>): void {
     if (!this.serviceActive()) return
-    if (event.data.source.kind !== 'user' || collectSessionTitleMessages([event]).length === 0) return
+    if (titleUserMessage(event) === undefined) return
+    const read = this.readStateFor(session)
     // A user rename pins the title: no automatic revision may override it.
-    if (this.get(session)?.source.kind === 'user') return
+    if (read.title?.source.kind === 'user') return
     const registration = this.registration
     if (registration !== undefined && !registration.closing) {
-      const messages = collectSessionTitleMessages(session.events, event.seq)
+      const messages = this.messagesThrough(read, event.seq)
       const shouldSchedule = registration.provider.automatic === 'all-prompts'
-        || (session.header.parentSession === undefined && messages.length === 1 && this.get(session) === undefined)
+        || (session.header.parentSession === undefined && messages.length === 1 && read.title === undefined)
       if (shouldSchedule) {
         const state = this.stateFor(session)
         const revision = this.supersede(state, 'newer user message superseded title generation')
@@ -505,7 +535,11 @@ export class SessionTitleService extends Service {
     const state = session === undefined ? undefined : this.work.get(session)
     const pending = state?.pending
     if (session === undefined || state === undefined || pending === undefined) return
-    const boundary = session.events.findLast(event => event.type === 'step/start' || event.type === 'step/end')
+    let boundary: SessionEvent<'step/start' | 'step/end'> | undefined
+    for (const event of session.readLog().reverseValuesOf(['step/start', 'step/end'])) {
+      boundary = event
+      break
+    }
     const route = session.requestHeader()?.config
     if (boundary?.type !== 'step/start'
       || boundary.seq <= pending.throughSeq
@@ -557,7 +591,7 @@ export class SessionTitleService extends Service {
       this.assertCurrent(session, work)
       await this.ensureFallback(session)
       this.assertCurrent(session, work)
-      const messages = collectSessionTitleMessages(session.events, work.throughSeq)
+      const messages = this.messagesThrough(this.readStateFor(session), work.throughSeq)
       const result = await work.registration.provider.generate({
         session,
         messages,
@@ -679,6 +713,22 @@ export class SessionTitleService extends Service {
     return state
   }
 
+  /** Replay an unseen suffix and return synchronous title read state. */
+  private readStateFor(session: Session): SessionTitleReadState {
+    return this.reads.read(session)
+  }
+
+  /** Return a detached immutable prompt list through one optional event boundary. */
+  private messagesThrough(
+    state: SessionTitleReadState,
+    throughSeq?: number,
+  ): readonly SessionTitleUserMessage[] {
+    const messages = throughSeq === undefined
+      ? [...state.messages]
+      : state.messages.filter(message => message.seq <= throughSeq)
+    return Object.freeze(messages)
+  }
+
   /** Queue detached service work and retain it through service disposal. */
   private defer(task: () => Promise<void>): void {
     const run = Promise.resolve().then(async () => {
@@ -756,7 +806,7 @@ export class SessionTitleService extends Service {
     this.assertServiceActive()
     const current = this.get(session)
     if (current !== undefined) return current
-    const [first] = collectSessionTitleMessages(session.events)
+    const [first] = this.readStateFor(session).messages
     if (first === undefined) return undefined
     const title = fallbackSessionTitle(
       first.text,

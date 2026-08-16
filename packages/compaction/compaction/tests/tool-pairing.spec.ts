@@ -241,7 +241,7 @@ describe('tool-pairing cache refresh', () => {
     ]
     const nodes: number[] = [0, 1, 2]
     let generation = 0
-    let eventCollectionReads = 0
+    let logCutReads = 0
     let eventIndexReads = 0
     const trackedEvents = new Proxy(events, {
       get(target, property, receiver) {
@@ -255,26 +255,26 @@ describe('tool-pairing cache refresh', () => {
     }
     const session = {
       surface,
-      get events() {
-        eventCollectionReads += 1
-        return trackedEvents
+      readLog() {
+        logCutReads += 1
+        return { at: (seq: number) => trackedEvents[seq] }
       },
     } as unknown as Session
 
     expect(toolPairingBalancedAfter(session, nodes[2]!)).toBe(true)
-    expect(eventCollectionReads).toBe(1)
+    expect(logCutReads).toBe(1)
     expect(eventIndexReads).toBe(3)
 
     expect(toolPairingBalancedBefore(session, nodes[0]!)).toBe(true)
     expect(toolPairingBalancedAfter(session, nodes[1]!)).toBe(false)
-    expect(eventCollectionReads).toBe(1)
+    expect(logCutReads).toBe(1)
     expect(eventIndexReads).toBe(3)
 
     events.push({
       type: 'turn/end', seq: 3, time: 3, data: { turn: 1, reason: { kind: 'completed' } },
     })
     expect(toolPairingBalancedAfter(session, nodes[2]!)).toBe(true)
-    expect(eventCollectionReads).toBe(1)
+    expect(logCutReads).toBe(1)
     expect(eventIndexReads).toBe(3)
 
     events.push({
@@ -286,7 +286,7 @@ describe('tool-pairing cache refresh', () => {
     })
     nodes.push(4)
     expect(toolPairingBalancedAfter(session, nodes[3]!)).toBe(true)
-    expect(eventCollectionReads).toBe(2)
+    expect(logCutReads).toBe(2)
     expect(eventIndexReads).toBe(4)
 
     events.push(
@@ -321,7 +321,7 @@ describe('tool-pairing cache refresh', () => {
     )
     nodes.push(5, 6)
     expect(toolPairingBalancedAfter(session, nodes[5]!)).toBe(true)
-    expect(eventCollectionReads).toBe(3)
+    expect(logCutReads).toBe(3)
     expect(eventIndexReads).toBe(6)
 
     events.push({
@@ -334,7 +334,7 @@ describe('tool-pairing cache refresh', () => {
     nodes.splice(0, nodes.length, 7)
     generation += 1
     expect(toolPairingBalancedAfter(session, nodes[0]!)).toBe(true)
-    expect(eventCollectionReads).toBe(4)
+    expect(logCutReads).toBe(4)
     expect(eventIndexReads).toBe(7)
   })
 
@@ -356,6 +356,7 @@ describe('tool-pairing cache refresh', () => {
     const nodes: number[] = [0, 1]
     const session = {
       events,
+      readLog: () => ({ at: (seq: number) => events[seq] }),
       surface: { nodes, replaceGeneration: 0 },
     } as unknown as Session
     expect(toolPairingBalancedAfter(session, nodes[1]!)).toBe(true)
@@ -398,25 +399,29 @@ describe('tool-pairing corrupt surfaces', () => {
 
   it('throws when a current surface seq has no matching event or indexes the wrong event', () => {
     const missingSeq = 1
+    const missingEvents = [{
+      type: 'user/message', seq: 0, time: 0,
+      data: createUserMessage({
+        content: [], source: { kind: 'user' },
+      }), surfaceOp: 'append',
+    } satisfies SessionEvent]
     const missing = {
-      events: [{
-        type: 'user/message', seq: 0, time: 0,
-        data: createUserMessage({
-          content: [], source: { kind: 'user' },
-        }), surfaceOp: 'append',
-      } satisfies SessionEvent],
+      events: missingEvents,
+      readLog: () => ({ at: (seq: number) => missingEvents[seq] }),
       surface: { nodes: [missingSeq], replaceGeneration: 0 },
     } as unknown as Session
     expect(() => toolPairingBalancedBefore(missing, missingSeq)).toThrow(/no matching session event/)
 
     const mismatchedSeq = 0
+    const mismatchedEvents = [{
+      type: 'user/message', seq: 99, time: 0,
+      data: createUserMessage({
+        content: [], source: { kind: 'user' },
+      }), surfaceOp: 'append',
+    } satisfies SessionEvent]
     const mismatched = {
-      events: [{
-        type: 'user/message', seq: 99, time: 0,
-        data: createUserMessage({
-          content: [], source: { kind: 'user' },
-        }), surfaceOp: 'append',
-      } satisfies SessionEvent],
+      events: mismatchedEvents,
+      readLog: () => ({ at: (seq: number) => mismatchedEvents[seq] }),
       surface: { nodes: [mismatchedSeq], replaceGeneration: 0 },
     } as unknown as Session
     expect(() => toolPairingBalancedBefore(mismatched, mismatchedSeq)).toThrow(/no matching session event/)

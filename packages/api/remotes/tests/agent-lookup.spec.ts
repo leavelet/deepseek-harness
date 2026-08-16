@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import { createApiRemoteAgentResolver } from '@deepseek-ai/dsh-api-remotes'
 import { TypertLookupFailure } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
@@ -25,13 +26,18 @@ async function createContext(): Promise<Context> {
 function provideSession(
   ctx: Context,
   meta: SessionHeader,
-  inspect: () => Promise<{ meta: SessionHeader; events: SessionEvent[] }>,
+  inspect: () => Promise<SessionInspection>,
 ): void {
   ctx.provide('sessionPersistence', {
     list: () => Promise.resolve([meta]),
     inspect,
     locate: () => undefined,
   } as never)
+}
+
+function inspection(meta: SessionHeader, events: readonly SessionEvent[]): SessionInspection {
+  const log = sessionLogCutFromEvents(events)
+  return { meta, log, events: log.materialize() }
 }
 
 function stubAgent(ctx: Context, session: Session): Agent {
@@ -43,14 +49,43 @@ describe('API Remote Agent resolver races', () => {
     const ctx = await createContext()
     const sessionId = sid('missing-after-inspect')
     const meta = header(sessionId)
-    provideSession(ctx, meta, () => Promise.resolve({
-      meta: { ...meta, cwd: undefined } as unknown as SessionHeader,
-      events: [],
-    }))
+    provideSession(ctx, meta, () => Promise.resolve(inspection(
+      { ...meta, cwd: undefined } as unknown as SessionHeader,
+      [],
+    )))
 
     const result = await createApiRemoteAgentResolver(ctx, {})(sessionId)
 
     expect(result).toMatchObject({ error: { code: 'session-not-found', details: { sessionId } } })
+    await ctx.fiber.dispose()
+  })
+
+  it('passes the stable log cut to cold setup without materializing events', async () => {
+    const ctx = await createContext()
+    const sessionId = sid('cut-only-setup')
+    const meta = header(sessionId)
+    const log = sessionLogCutFromEvents([])
+    const inspected: SessionInspection = {
+      meta,
+      log,
+      get events(): readonly SessionEvent[] {
+        throw new Error('complete event materialization is forbidden in cold setup')
+      },
+    }
+    provideSession(ctx, meta, () => Promise.resolve(inspected))
+    const setup = vi.fn((source: SessionInspection) => {
+      expect(source.log).toBe(log)
+      return () => {}
+    })
+    vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {
+      const session = ctx.sessions.create(sessionId, { meta: { cwd: '/proj' } })
+      return { agent: stubAgent(ctx, session), dispose: () => Promise.resolve() }
+    })
+
+    const result = await createApiRemoteAgentResolver(ctx, { setup })(sessionId)
+
+    expect(result).toMatchObject({ agent: { id: sessionId } })
+    expect(setup).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
   })
 
@@ -61,7 +96,7 @@ describe('API Remote Agent resolver races', () => {
     let published: Session | undefined
     provideSession(ctx, meta, () => {
       published = ctx.sessions.create(sessionId, { meta: { cwd: '/proj' } })
-      return Promise.resolve({ meta, events: [] })
+      return Promise.resolve(inspection(meta, []))
     })
     const resume = vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {
       if (published === undefined) throw new Error('Session was not published')
@@ -81,7 +116,7 @@ describe('API Remote Agent resolver races', () => {
     const meta = header(sessionId)
     provideSession(ctx, meta, () => {
       ctx.sessions.create(sessionId, { meta: { cwd: '/proj', origin: 'subagent' } })
-      return Promise.resolve({ meta, events: [] })
+      return Promise.resolve(inspection(meta, []))
     })
     const resume = vi.spyOn(ctx.agents, 'resume')
 
@@ -97,7 +132,7 @@ describe('API Remote Agent resolver races', () => {
       const ctx = await createContext()
       const sessionId = sid(`owned-${winner}-resume-race`)
       const meta = header(sessionId)
-      provideSession(ctx, meta, () => Promise.resolve({ meta, events: [] }))
+      provideSession(ctx, meta, () => Promise.resolve(inspection(meta, [])))
       vi.spyOn(ctx.agents, 'resume').mockImplementationOnce(async () => {
         const session = ctx.sessions.create(sessionId, { meta: { cwd: '/proj', origin: 'subagent' } })
         if (winner === 'agent') ctx.agents.register(stubAgent(ctx, session))
@@ -118,7 +153,7 @@ describe('API Remote Agent resolver races', () => {
     let published: Session | undefined
     provideSession(ctx, meta, () => {
       published = ctx.sessions.create(sessionId, { meta: { cwd: '/proj' } })
-      return Promise.resolve({ meta, events: [] })
+      return Promise.resolve(inspection(meta, []))
     })
     const agentCtx = ctx.extend()
     vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {

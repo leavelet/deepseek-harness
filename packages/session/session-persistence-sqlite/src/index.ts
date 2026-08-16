@@ -269,7 +269,7 @@ export class SqliteSessionPersistence extends SessionPersistence implements Pers
     const { preserved, tornFrom } = scanRows(eventRows)
     return {
       meta: rowToMeta(row),
-      events: preserved,
+      log: { kind: 'events', events: preserved },
       revision: sqliteRevision(this.storeIdentity, row),
       ...tornFrom !== undefined ? { tornMarker: tornFrom } : {},
     }

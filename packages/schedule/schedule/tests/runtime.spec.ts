@@ -406,9 +406,14 @@ describe('Schedule timer and admission runtime', () => {
     appendAfter(unreadable, 'schedule-1', 1, Date.now() - 1_000)
     unreadable.controls.onReserve = () => {
       unreadable.controls.onReserve = undefined
-      Object.defineProperty(unreadable.agent.session, 'events', {
+      unreadable.agent.session.append('schedule/change', {
+        version: 1,
+        operation: 'delete',
+        id: ScheduleId('schedule-1'),
+      })
+      Object.defineProperty(unreadable.agent.session, 'readLog', {
         configurable: true,
-        get() { throw new Error('became unreadable') },
+        value() { throw new Error('became unreadable') },
       })
     }
     const unreadableRuntime = runtimeFor(unreadable)

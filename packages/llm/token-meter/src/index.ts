@@ -9,7 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { BlockAssembler, deepFreeze } from '@deepseek-ai/dsh-llm'
 import type { Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { canonicalHeader, headerEquals, isSurfaceEvent } from '@deepseek-ai/dsh-session'
+import { SessionEventFold, canonicalHeader, headerEquals, isSurfaceEvent } from '@deepseek-ai/dsh-session'
 // Type-only: resolves the optional projection registry Context declaration.
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {
@@ -32,7 +32,6 @@ interface MeasurementAnchor {
 }
 
 interface ReplayState {
-  consumedEvents: number
   header: EpochHeader | undefined
   surface: TokenSurfaceNode[]
   surfaceTokens: number
@@ -76,7 +75,17 @@ export class TokenMeter extends Service {
   // the public type excludes settings while validateConfigKeys rejects them.
   static Config: z<TokenMeterConfig> = z.object({}) as unknown as z<TokenMeterConfig>
 
-  private readonly states = new WeakMap<Session, ReplayState>()
+  private readonly fold = new SessionEventFold<ReplayState>(
+    () => ({
+      header: undefined,
+      surface: [],
+      surfaceTokens: 0,
+      stepStart: undefined,
+      anchor: undefined,
+    }),
+    (state, event, session) => { this._foldEvent(session, state, event) },
+    ['request/header', 'step/start', 'step/end', 'user/message', 'assistant/message', 'tool/result'],
+  )
 
   constructor(ctx: Context, config: TokenMeterConfig = {}) {
     super(ctx, 'tokenMeter')
@@ -92,8 +101,8 @@ export class TokenMeter extends Service {
 
     // Readers catch up independently, while eager observation bounds ordinary
     // read latency without creating state for sessions no consumer has read.
-    ctx.on('session/event', (session) => {
-      if (this.states.has(session)) this._sync(session)
+    ctx.on('session/event', (session, event) => {
+      this.fold.advance(session, event)
     })
   }
 
@@ -137,7 +146,7 @@ export class TokenMeter extends Service {
     }
 
     return deepFreeze(structuredClone({
-      logRevision: state.consumedEvents,
+      logRevision: session.seq,
       baseline,
       surfaceDeltaTokens,
       totalTokens: Math.max(0, baseline.tokens + surfaceDeltaTokens),
@@ -158,26 +167,7 @@ export class TokenMeter extends Service {
 
   /** Catch one session's fold up to the current durable tail. */
   private _sync(session: Session): ReplayState {
-    let state = this.states.get(session)
-    if (state === undefined) {
-      state = {
-        consumedEvents: 0,
-        header: undefined,
-        surface: [],
-        surfaceTokens: 0,
-        stepStart: undefined,
-        anchor: undefined,
-      }
-      this.states.set(session, state)
-    }
-
-    while (state.consumedEvents < session.events.length) {
-      // oxlint-disable-next-line typescript/no-non-null-assertion -- contiguous session seqs index the durable log
-      const event = session.events[state.consumedEvents]!
-      this._foldEvent(session, state, event)
-      state.consumedEvents += 1
-    }
-    return state
+    return this.fold.read(session)
   }
 
   /**
@@ -284,6 +274,7 @@ export class TokenMeter extends Service {
 
     const assembler = new BlockAssembler()
     const seen = new Set<number>()
+    const log = session.readLog()
     for (const seq of sourceSeqs) {
       if (seq >= event.seq) {
         throw new Error(`token meter: assistant/message at seq ${event.seq} source seq ${seq} is not earlier`)
@@ -294,9 +285,10 @@ export class TokenMeter extends Service {
       seen.add(seq)
       // Session construction validates contiguous seqs, and the explicit
       // earlier-than-assistant check above therefore guarantees existence.
-      const source = session.events[seq]
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      const sourceEvent = source!
+      const sourceEvent = log.at(seq)
+      if (sourceEvent === undefined) {
+        throw new Error(`token meter: assistant/message at seq ${event.seq} source seq ${seq} is missing`)
+      }
       if (sourceEvent.type !== 'assistant/chunk') {
         throw new Error(`token meter: assistant/message at seq ${event.seq} source seq ${seq} is not assistant/chunk`)
       }

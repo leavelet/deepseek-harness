@@ -9,6 +9,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-commands'
+const COMMAND_REPLAY_TYPES = ['command/run', 'command/done'] as const
 
 /** Cordis companion plugin name. */
 export const name = 'commands-invariant'
@@ -35,18 +36,20 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
       fail(`command/done ${JSON.stringify(event.data.commandId)} pairs no prior command/run in this log`)
     }
     const source = event.data.sourceEventSeq
-    const sourceEvent = source === undefined ? undefined : session.events[source]
-    if (source !== undefined
-      && (event.data.kind !== 'success'
-        || !Number.isSafeInteger(source) || source < 0 || source >= event.seq
+    if (source !== undefined) {
+      const validIndex = Number.isSafeInteger(source) && source >= 0 && source < event.seq
+      const sourceEvent = validIndex ? session.readLog().at(source) : undefined
+      if (event.data.kind !== 'success'
+        || !validIndex
         || sourceEvent?.seq !== source
         || sourceEvent.type === 'command/run'
-        || sourceEvent.type === 'command/done')) {
-      fail(`command/done ${JSON.stringify(event.data.commandId)} has invalid sourceEventSeq ${String(source)}`)
+        || sourceEvent.type === 'command/done') {
+        fail(`command/done ${JSON.stringify(event.data.commandId)} has invalid sourceEventSeq ${String(source)}`)
+      }
     }
   }
   for (const session of ctx.sessions.list()) {
-    for (const event of session.events) validateEvent(session, event)
+    for (const event of session.readLog().valuesOf(COMMAND_REPLAY_TYPES)) validateEvent(session, event)
   }
   ctx.on('internal/dispatch', (_mode, eventName, args) => {
     if (eventName !== 'session/event') return

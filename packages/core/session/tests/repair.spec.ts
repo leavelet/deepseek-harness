@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { CallId , createMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
-import { interruptedTurnClosers, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '../src/index.ts'
-import type { SessionEvent, SurfaceEvent } from '../src/index.ts'
+import {
+  interruptedTurnClosers,
+  interruptedTurnClosersFromLog,
+  interruptedTurnClosersFromRecords,
+  sessionLogCutFromEvents,
+  TOOL_NOT_STARTED,
+  TOOL_OUTCOME_UNKNOWN,
+} from '../src/index.ts'
+import type { SessionEvent, StorageRecord, SurfaceEvent } from '../src/index.ts'
 
 /**
  * Unit coverage for the crash-recovery closer synthesis. The persistence
@@ -26,6 +33,74 @@ describe('interruptedTurnClosers', () => {
 
   it('returns nothing for an empty log', () => {
     expect(interruptedTurnClosers([])).toEqual([])
+  })
+
+  it('uses a packed tail member as the closer sequence and timestamp anchor', () => {
+    const records: StorageRecord[] = [
+      { type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } },
+      {
+        type: 'text-chunks',
+        seq0: 1,
+        time0: 20,
+        data: { turn: 1, step: 1, index: 0, dt: [2, 3], texts: ['a', 'b', 'c'] },
+      },
+    ]
+
+    expect(interruptedTurnClosersFromRecords(records)).toEqual([{
+      type: 'turn/end',
+      seq: 4,
+      time: 25,
+      data: { turn: 1, reason: { kind: 'interrupted' } },
+    }])
+  })
+
+  it('uses the final structural record after an intermediate packed run', () => {
+    const records: StorageRecord[] = [
+      { type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } },
+      {
+        type: 'text-chunks',
+        seq0: 1,
+        time0: 20,
+        data: { turn: 1, step: 1, index: 0, dt: [2], texts: ['a', 'b'] },
+      },
+      { type: 'step/start', seq: 3, time: 30, data: { turn: 1, step: 2 } },
+    ]
+
+    expect(interruptedTurnClosersFromRecords(records)).toEqual([
+      { type: 'step/end', seq: 4, time: 30, data: { turn: 1, step: 2 } },
+      { type: 'turn/end', seq: 5, time: 30, data: { turn: 1, reason: { kind: 'interrupted' } } },
+    ])
+  })
+
+  it('uses indexed recovery events plus one final point read from a log cut', () => {
+    const events: SessionEvent[] = [
+      { type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } },
+      { type: 'assistant/chunk', seq: 1, time: 20, data: {
+        turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' },
+      } },
+      { type: 'assistant/chunk', seq: 2, time: 25, data: {
+        turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'b' },
+      } },
+    ]
+    const base = sessionLogCutFromEvents(events)
+    let selectedTypes: readonly string[] = []
+
+    const closers = interruptedTurnClosersFromLog({
+      length: base.length,
+      at: seq => base.at(seq),
+      valuesOf: (types, from, to) => {
+        selectedTypes = types
+        return base.valuesOf(types, from, to)
+      },
+    })
+
+    expect(selectedTypes).not.toContain('assistant/chunk')
+    expect(closers).toEqual([{
+      type: 'turn/end',
+      seq: 3,
+      time: 25,
+      data: { turn: 1, reason: { kind: 'interrupted' } },
+    }])
   })
 
   it('closes an open turn with no open step (turn/end {interrupted} only)', () => {

@@ -4,7 +4,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { appendFile, mkdtemp, mkdir, rm, readFile, writeFile, readdir, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { performance } from 'node:perf_hooks'
+import SessionStore, { SessionId, storageRecordsValues } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
@@ -36,6 +37,10 @@ let root: string
 const dirs: string[] = []
 
 type MutableSessionHeader = { -readonly [K in keyof SessionHeader]: SessionHeader[K] }
+
+interface PlaintextReaderInternals {
+  readPlaintextPrefix(buffer: Buffer, signal?: AbortSignal): Promise<unknown>
+}
 
 /** Test-only mutable view used to verify that backends detach returned/caller metadata. */
 function mutableHeader(header: SessionHeader): MutableSessionHeader {
@@ -327,6 +332,29 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     expect(statRace.reads).toBe(4)
   })
 
+  it('yields while scanning one oversized plaintext artifact', async () => {
+    const header = meta('cancel-plaintext-large-artifact')
+    const event = {
+      type: 'turn/start',
+      seq: 0,
+      time: 1,
+      data: { turn: 1, padding: 'x'.repeat(1_100_000) },
+    }
+    const buffer = Buffer.from([
+      JSON.stringify(toHeaderLine(header)),
+      JSON.stringify(event),
+      '',
+    ].join('\n'))
+    const controller = new AbortController()
+    const reason = new Error('cancel between plaintext JSONL scan slices')
+    const reader = ctx.sessionPersistence as unknown as PlaintextReaderInternals
+    vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(501)
+    const pending = reader.readPlaintextPrefix(buffer, controller.signal)
+    queueMicrotask(() => { controller.abort(reason) })
+
+    await expect(pending).rejects.toBe(reason)
+  })
+
   it('keeps the same location on resume and gives a fork its own location', async () => {
     const parent = meta('location-parent', '/work')
     const parentLocation = ctx.sessionPersistence.locate(parent)
@@ -415,7 +443,11 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     const persistence = ctx.sessionPersistence as JsonlSessionPersistence
     statRace.path = rawLogPath(root, m.cwd, m.id)
 
-    await expect(persistence.loadStored(m.id)).resolves.toMatchObject({ events: oneTurnLog() })
+    const stored = await persistence.loadStored(m.id)
+    expect(stored?.log.kind).toBe('packed')
+    if (stored?.log.kind !== 'packed') throw new Error('JSONL must retain packed restore records')
+    expect(stored.log.eventCount).toBe(oneTurnLog().length)
+    expect([...storageRecordsValues(stored.log.records)]).toEqual(oneTurnLog())
     expect(statRace.reads).toBe(4)
   })
 
@@ -869,6 +901,7 @@ describe('JsonlSessionPersistence: scanLog unit', () => {
 
     expect(checkpoint).toMatchObject({
       inputBytes: header.length + split,
+      recordCount: 1,
       eventCount: 1,
     })
     expect(scanner.finish()).toEqual(scanLog(Buffer.concat([header, body])))
@@ -1128,7 +1161,10 @@ describe('JsonlSessionPersistence: default packed chunk rows', () => {
       JSON.stringify({ type: 'text-chunks', seq0: 1, time0: 2, data: { turn: 1, step: 1, index: 0, dt: [1, 1], texts: ['a', 'b', 'c'] } }),
       JSON.stringify({ type: 'turn/end', seq: 4, time: 5, data: { turn: 1, reason: { kind: 'completed' } } }),
     ].join('\n') + '\n'
-    const { events } = scanLog(Buffer.from(logText))
+    const scanned = scanLog(Buffer.from(logText))
+    expect(scanned.records).toHaveLength(3)
+    expect(scanned.eventCount).toBe(5)
+    const { events } = scanned
     expect(events.map(e => e.seq)).toEqual([0, 1, 2, 3, 4])
     expect(events[2]).toEqual({ type: 'assistant/chunk', seq: 2, time: 3, data: { turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'b' } } })
   })

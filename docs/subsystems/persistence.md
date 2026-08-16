@@ -201,10 +201,17 @@ declare class SessionPreparation implements Disposable {
 interface SessionInspection {
   /** Validated immutable session metadata. */
   readonly meta: SessionHeader
-  /** Validated contiguous logical event log. */
+  /** Stable validated logical log cut. */
+  readonly log: SessionLogCut
+  /**
+   * Complete validated logical event log. Access may materialize every event;
+   * bounded and selected-type consumers use {@link log} instead.
+   */
   readonly events: readonly SessionEvent[]
 }
 ```
+
+`log` is the primary read face: it captures one immutable logical prefix and supports point, range, reverse, and selected-type iteration without requiring a complete event array. `events` remains a lazy compatibility view for consumers whose operation is intrinsically whole-log, such as export and full-text indexing.
 
 ## Lightweight source revisions
 
@@ -381,5 +388,5 @@ abstract listSnapshots(signal?: AbortSignal): Promise<SessionPersistenceSnapshot
 
 Types: [SessionEvent](session.md) · [SessionId](core.md)
 
-Source: [`packages/session/session-persistence/src/index.ts:84`](../../packages/session/session-persistence/src/index.ts)
+Source: [`packages/session/session-persistence/src/index.ts:92`](../../packages/session/session-persistence/src/index.ts)
 <!-- END GENERATED cordis-surface -->

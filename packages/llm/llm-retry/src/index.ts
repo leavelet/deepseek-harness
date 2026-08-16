@@ -179,13 +179,16 @@ export function apply(ctx: Context, config: Config = {}, internals: RetryInterna
     }
 
     const policyKey = retryPolicyKey(policy)
-    const priorPolicyRetry = agent.session.events.findLast((event): event is SessionEvent<'llm/retry'> =>
-      event.type === 'llm/retry'
-      && event.data.turn === turn
-      && event.data.step === step
-      && event.data.provider === provider
-      && event.data.policyKey === policyKey,
-    )
+    let priorPolicyRetry: SessionEvent<'llm/retry'> | undefined
+    for (const event of agent.session.readLog().reverseValuesOf(['llm/retry'])) {
+      if (event.data.turn === turn
+        && event.data.step === step
+        && event.data.provider === provider
+        && event.data.policyKey === policyKey) {
+        priorPolicyRetry = event
+        break
+      }
+    }
     const previousRetry = priorPolicyRetry?.data.retry ?? 0
     if (policy.mode === 'normal' && previousRetry >= policy.maxRetries) return next()
     const retry = previousRetry + 1

@@ -7,7 +7,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import { SessionPreparation } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionId, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId, SessionHeader, SessionLogCut } from '@deepseek-ai/dsh-session'
 import type { SessionPersistenceRevision } from './revision.ts'
 
 // Re-export the metadata vocabulary so Consumers import it from the Service Definition.
@@ -26,7 +26,12 @@ export interface SessionPersistenceSnapshot {
 export interface SessionInspection {
   /** Validated immutable session metadata. */
   readonly meta: SessionHeader
-  /** Validated contiguous logical event log. */
+  /** Stable validated logical log cut. */
+  readonly log: SessionLogCut
+  /**
+   * Complete validated logical event log. Access may materialize every event;
+   * bounded and selected-type consumers use {@link log} instead.
+   */
   readonly events: readonly SessionEvent[]
 }
 
@@ -53,6 +58,9 @@ export {
 export type {
   PersistenceBackend,
   PersistenceCoordinatorOptions,
+  ExpandedStoredLog,
+  PackedStoredLog,
+  StoredLog,
   StoredPrefix,
   StoredSuffix,
 } from './coordinator.ts'
@@ -161,7 +169,7 @@ export abstract class SessionPersistence extends Service {
       throw new Error('cannot prepare a session: SessionStore is not configured')
     }
     return SessionPreparation.create(sessions.prepare(id, {
-      seed: loaded.events.map(event => structuredClone(event)),
+      seed: Array.from(loaded.log.values(), event => structuredClone(event)),
       meta: structuredClone(loaded.meta),
       seedSource: 'persistence',
     }))

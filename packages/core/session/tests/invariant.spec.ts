@@ -387,6 +387,27 @@ describe('session-log invariants', () => {
       .not.toThrow()
   })
 
+  it('validates packed historical chunk runs against their owning step', async () => {
+    const { ctx } = await setup()
+    const chunks = ['a', 'b', 'c'].map((text, index) => ({
+      type: 'assistant/chunk' as const,
+      seq: index + 1,
+      time: index + 2,
+      data: {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta' as const, index: 0, text },
+      },
+    }))
+
+    expect(() => ctx.sessions.create(SessionId('packed-chunks-outside-step'), {
+      seed: [
+        { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+        ...chunks,
+      ],
+    })).toThrow(/assistant\/chunk names turn 1\/step 1 but open is turn 1\/step null/)
+  })
+
   it('rebuilds trace state for sessions that exist when the companion reloads', async () => {
     const { ctx, fiber } = await setup()
     const session = ctx.sessions.create()

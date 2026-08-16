@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-08-05-context-form-vocabulary.md
-2026-08-05-context-form-vocabulary.md: 27c36f999b676026ca09f4f0e226c8ed95ef4918
-2026-08-05-context-form-vocabulary.zh.md: 38e0435485d3cc866e6f8b3b61ec6837fca6d026
+2026-08-05-context-form-vocabulary.md: e02b67701981dad875b172f689c69495526c4c7d
+2026-08-05-context-form-vocabulary.zh.md: bef234d5551e6626a2f0490a1476b8bf9f00e5f2

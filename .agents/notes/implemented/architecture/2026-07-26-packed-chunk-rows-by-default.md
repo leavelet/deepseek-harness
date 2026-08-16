@@ -14,11 +14,11 @@ The JSONL storage seam can reduce that envelope cost without changing the logica
 
 `dsh-session-persistence-jsonl` resolves an omitted `packChunks` to `true`. The ACP demo wrapper exposes the same default, and every composition that omits the field inherits packed writes. `packChunks: false` remains an explicit write-side diagnostic mode that stores one event per line.
 
-Reading is unconditional and layout-blind. Packed, unpacked, and mixed files load into the same contiguous `SessionEvent[]`, so the default does not require a session-format version change or an on-disk runtime migration. The option controls newly appended batches only; it never selects a reader mode.
+Reading is unconditional and layout-blind. Packed, unpacked, and mixed files expose the same contiguous logical `SessionEvent` stream, so the default does not require a session-format version change or an on-disk runtime migration. JSONL restoration may transfer validated storage records into Session without expanding packed rows; callers still observe only logical events. The [bounded Session-log read decision](2026-08-16-bounded-session-log-reads-and-packed-retention.md) owns that private retention and its explicit materialization API. The option controls newly appended batches only; it never selects a reader mode.
 
 ### Logical events and physical rows
 
-Packing stays at the `dsh-session` storage seam through `packChunkRuns()` and `decodeStorageRecord()`. The encoder recognizes exact delta-event shapes, preserves unrecognized events verbatim, and packs only runs of at least three. A packed row is storage vocabulary, not a `SessionEventMap` member: it never enters `Session.events` or fires `session/event`.
+Packing stays at the `dsh-session` storage seam through `packChunkRuns()` and the storage-record readers. The encoder recognizes exact delta-event shapes, preserves unrecognized events verbatim, and packs only runs of at least three. A packed row is storage vocabulary, not a `SessionEventMap` member: it is never returned as a public event value or fired through `session/event`, even when Session retains that row privately.
 
 The JSONL backend packs each durable append batch. Raw `compression: 'none'` and default Zstandard framing carry the same logical storage records; selecting raw mode for reviewable fixtures does not disable packing. Repository replay readers and normalizers decode the shared row format instead of maintaining snapshot-specific codecs.
 
@@ -54,6 +54,6 @@ JSONL persistence tests prove that omission writes a packed row, explicit `false
 
 ## Consequences
 
-Ordinary JSONL writes and committed fixtures use fewer physical rows while preserving the exact logical event stream. Runtime readers accept every existing layout, and operators retain a deliberate unpacked diagnostic mode. Raw files are less convenient for per-token line processing, and external tools that incorrectly treat every post-header row as a `SessionEvent` encounter storage tags more often; supported readers call `decodeStorageRecord()`.
+Ordinary JSONL writes and committed fixtures use fewer physical rows while preserving the exact logical event stream. Runtime readers accept every existing layout, active Sessions retain eligible rows privately, and operators retain a deliberate unpacked diagnostic mode. Raw files are less convenient for per-token line processing, and external tools that incorrectly treat every post-header row as a `SessionEvent` encounter storage tags more often; supported readers use the storage-record API or explicitly materialize logical events.
 
 The repository carries a large mechanical fixture diff, reviewed through decoded equality and the canonical-layout gate rather than token-by-token line inspection. It also temporarily carries one branch migration command and its links; the separate removal proposal prevents that transition aid from becoming permanent process surface.

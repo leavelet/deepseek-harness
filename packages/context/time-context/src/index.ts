@@ -56,23 +56,19 @@ function formatDuration(elapsedMs: number): string {
 
 /** Find the latest model-visible event, excluding this plugin's pending append. */
 function precedingMessageTime(agent: Agent): number | undefined {
-  for (const event of [...agent.session.events].reverse()) {
-    switch (event.type) {
-      case 'user/message':
-      case 'assistant/message':
-      case 'tool/result':
-        return event.time
-      default:
-        // Merge-extensible session events: non-surface records are not messages.
-        break
-    }
+  for (const event of agent.session.readLog().reverseValuesOf([
+    'user/message',
+    'assistant/message',
+    'tool/result',
+  ])) {
+    return event.time
   }
   return undefined
 }
 
 /** Find the preceding time-context event within the open turn. */
 function precedingStepContextTime(agent: Agent, turn: number): number | undefined {
-  for (const event of [...agent.session.events].reverse()) {
+  for (const event of agent.session.readLog().reverseValuesOf(['turn/start', 'user/message'])) {
     if (event.type === 'turn/start' && event.data.turn === turn) return undefined
     if (event.type === 'user/message'
       && event.data.source.kind === 'plugin'
@@ -85,9 +81,8 @@ function precedingStepContextTime(agent: Agent, turn: number): number | undefine
 
 /** Find this plugin's latest durable injection, including a shadowed surface event. */
 function latestInjectionTime(agent: Agent): number | undefined {
-  for (const event of [...agent.session.events].reverse()) {
-    if (event.type === 'user/message'
-      && event.data.source.kind === 'plugin'
+  for (const event of agent.session.readLog().reverseValuesOf(['user/message'])) {
+    if (event.data.source.kind === 'plugin'
       && event.data.source.plugin === name) {
       return event.time
     }
@@ -97,13 +92,18 @@ function latestInjectionTime(agent: Agent): number | undefined {
 
 /** Collect already-entered and proposed user messages belonging to one open turn. */
 function requestMessages(agent: Agent, turn: number, proposed: readonly UserMessage[]): UserMessage[] {
-  const start = agent.session.events.findLastIndex(
-    event => event.type === 'turn/start' && event.data.turn === turn,
-  )
-  const entered = start < 0
-    ? []
-    : agent.session.events.slice(start + 1)
-      .flatMap(event => event.type === 'user/message' ? [event.data] : [])
+  const log = agent.session.readLog()
+  let start: number | undefined
+  for (const event of log.reverseValuesOf(['turn/start'])) {
+    if (event.data.turn === turn) {
+      start = event.seq
+      break
+    }
+  }
+  const entered: UserMessage[] = []
+  if (start !== undefined) {
+    for (const event of log.valuesOf(['user/message'], start + 1)) entered.push(event.data)
+  }
   return [...entered, ...proposed]
 }
 

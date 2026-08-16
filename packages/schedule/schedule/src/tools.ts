@@ -13,7 +13,7 @@ import {
   createAfterScheduleRecord,
   createAtScheduleRecord,
   createEveryScheduleRecord,
-  foldScheduleEvents,
+  foldScheduleSession,
   MIN_EVERY_INTERVAL_SECONDS,
   ScheduleId,
   ScheduleInputError,
@@ -219,9 +219,9 @@ function inputError(error: ScheduleInputError): ScheduleToolError {
 }
 
 /** Fold only after a successful preflight, mapping corruption to a stable value. */
-function foldForTool(agent: Agent): ReturnType<typeof foldScheduleEvents> | ScheduleToolError {
+function foldForTool(agent: Agent): ReturnType<typeof foldScheduleSession> | ScheduleToolError {
   try {
-    return foldScheduleEvents(agent.session.events, agent.session.header.seedLength ?? 0)
+    return foldScheduleSession(agent.session)
   } catch (error: unknown) {
     return error instanceof ScheduleLogError ? corruptLogError() : internalError()
   }
@@ -229,7 +229,7 @@ function foldForTool(agent: Agent): ReturnType<typeof foldScheduleEvents> | Sche
 
 /** Whether a fold attempt produced an error rather than replay state. */
 function isToolError(
-  value: ReturnType<typeof foldScheduleEvents> | ScheduleToolError,
+  value: ReturnType<typeof foldScheduleSession> | ScheduleToolError,
 ): value is ScheduleToolError {
   return 'code' in value
 }

@@ -28,11 +28,16 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
       fail('a loop-built request must carry a frozen messages array')
     }
 
-    const events = session.events
-    if (!events.some(event => event.type === 'step/start')) {
+    const log = session.readLog()
+    let hasStep = false
+    for (const _event of log.valuesOf(['step/start'])) {
+      hasStep = true
+      break
+    }
+    if (!hasStep) {
       return fail('a loop-built request with no step/start in its session log')
     }
-    const header = foldRequestHeader(events)
+    const header = foldRequestHeader(log.valuesOf(['request/header']))
     if (header === undefined) {
       return fail('a loop-built request with no request/header event in its session log')
     }

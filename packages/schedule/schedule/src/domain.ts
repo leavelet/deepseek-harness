@@ -3,7 +3,8 @@
  * @module @deepseek-ai/dsh-schedule
  */
 
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {
   AfterScheduleRecord,
   AtInput,
@@ -552,6 +553,12 @@ export function resolveEveryOccurrence(
 
 type DecodedDispatch = Extract<ScheduleChange, { operation: 'dispatch' }>
 
+interface MutableScheduleFold {
+  readonly seedLength: number
+  readonly active: Map<ScheduleIdType, ScheduleRecord>
+  readonly seen: Set<ScheduleIdType>
+}
+
 /** Apply one decoded dispatch to its exact active record. */
 function dispatchedRecord(record: ScheduleRecord, change: DecodedDispatch): ScheduleRecord | undefined {
   const hasAcceptedAt = 'acceptedAt' in change
@@ -564,6 +571,99 @@ function dispatchedRecord(record: ScheduleRecord, change: DecodedDispatch): Sche
   return occurrence.nextScheduledAt === undefined
     ? undefined
     : Object.freeze({ ...record, scheduledAt: occurrence.nextScheduledAt })
+}
+
+/** Apply one owned schedule event after all fallible decoding for that transition. */
+function applyScheduleEvent(state: MutableScheduleFold, event: SessionEvent): void {
+  if (event.seq < state.seedLength || event.type !== 'schedule/change') return
+  const change = decodeScheduleChange(event.data)
+  switch (change.operation) {
+    case 'create':
+      if (state.seen.has(change.schedule.id)) {
+        throw new ScheduleLogError(`schedule id ${JSON.stringify(change.schedule.id)} was reused`)
+      }
+      state.seen.add(change.schedule.id)
+      state.active.set(change.schedule.id, change.schedule)
+      break
+    case 'delete':
+      if (!state.active.delete(change.id)) {
+        throw new ScheduleLogError(`schedule delete targets inactive id ${JSON.stringify(change.id)}`)
+      }
+      break
+    case 'dispatch': {
+      const record = state.active.get(change.id)
+      if (record === undefined) {
+        throw new ScheduleLogError(`schedule dispatch targets inactive id ${JSON.stringify(change.id)}`)
+      }
+      const next = dispatchedRecord(record, change)
+      if (next === undefined) state.active.delete(change.id)
+      else state.active.set(change.id, next)
+      break
+    }
+    /* v8 ignore next 3 -- decodeScheduleChange returns a closed operation union. */
+    default: {
+      const unreachable: never = change
+      throw new ScheduleLogError(`unknown decoded schedule change ${String(unreachable)}`)
+    }
+  }
+}
+
+/** Detach the public immutable view from mutable replay maps. */
+function scheduleFoldView(state: MutableScheduleFold): FoldedSchedules {
+  return Object.freeze({
+    active: Object.freeze([...state.active.values()]),
+    seenIds: Object.freeze([...state.seen]),
+  })
+}
+
+const liveScheduleFolds = new SessionEventFold<MutableScheduleFold>(
+  (session) => {
+    const seedLength = session.header.seedLength ?? 0
+    if (!Number.isSafeInteger(seedLength) || seedLength < 0 || seedLength > session.seq) {
+      throw new ScheduleLogError('schedule seedLength must be within the supplied event log')
+    }
+    return { seedLength, active: new Map(), seen: new Set() }
+  },
+  applyScheduleEvent,
+  ['schedule/change'],
+)
+
+/**
+ * Incrementally fold one live Session without materializing its complete log.
+ * @param session - Session whose owned schedule suffix is folded.
+ * @returns detached active records and used ids.
+ */
+export function foldScheduleSession(session: Session): FoldedSchedules {
+  return scheduleFoldView(liveScheduleFolds.read(session))
+}
+
+/**
+ * Whether one live Session owns any schedule record, including a corrupt one.
+ * @param session - Session whose schedule suffix is inspected.
+ * @returns whether the suffix contains or attempts to contain a schedule record.
+ */
+export function sessionHasScheduleEvents(session: Session): boolean {
+  try {
+    const state = liveScheduleFolds.read(session)
+    return state.seen.size > 0
+  } catch {
+    // A corrupt owned event still needs the runtime drive that reports the fault.
+    return true
+  }
+}
+
+/**
+ * Validate one uncommitted schedule event against the current live fold.
+ * @param session - Session supplying the committed schedule state.
+ * @param event - candidate event at the Session's next seq.
+ */
+export function validateScheduleCandidate(session: Session, event: SessionEvent): void {
+  const current = liveScheduleFolds.read(session)
+  applyScheduleEvent({
+    seedLength: current.seedLength,
+    active: new Map(current.active),
+    seen: new Set(current.seen),
+  }, event)
 }
 
 /**
@@ -579,45 +679,17 @@ export function foldScheduleEvents(
   if (!Number.isSafeInteger(seedLength) || seedLength < 0 || seedLength > events.length) {
     throw new ScheduleLogError('schedule seedLength must be within the supplied event log')
   }
-  const active = new Map<ScheduleIdType, ScheduleRecord>()
-  const seen = new Set<ScheduleIdType>()
-  for (const event of events.slice(seedLength)) {
-    if (event.type !== 'schedule/change') continue
-    const change = decodeScheduleChange(event.data)
-    switch (change.operation) {
-      case 'create':
-        if (seen.has(change.schedule.id)) {
-          throw new ScheduleLogError(`schedule id ${JSON.stringify(change.schedule.id)} was reused`)
-        }
-        seen.add(change.schedule.id)
-        active.set(change.schedule.id, change.schedule)
-        break
-      case 'delete':
-        if (!active.delete(change.id)) {
-          throw new ScheduleLogError(`schedule delete targets inactive id ${JSON.stringify(change.id)}`)
-        }
-        break
-      case 'dispatch': {
-        const record = active.get(change.id)
-        if (record === undefined) {
-          throw new ScheduleLogError(`schedule dispatch targets inactive id ${JSON.stringify(change.id)}`)
-        }
-        const next = dispatchedRecord(record, change)
-        if (next === undefined) active.delete(change.id)
-        else active.set(change.id, next)
-        break
-      }
-      /* v8 ignore next 3 -- decodeScheduleChange returns a closed operation union. */
-      default: {
-        const unreachable: never = change
-        throw new ScheduleLogError(`unknown decoded schedule change ${String(unreachable)}`)
-      }
-    }
+  const state: MutableScheduleFold = {
+    seedLength,
+    active: new Map(),
+    seen: new Set(),
   }
-  return Object.freeze({
-    active: Object.freeze([...active.values()]),
-    seenIds: Object.freeze([...seen]),
-  })
+  for (let seq = seedLength; seq < events.length; seq += 1) {
+    // Range validation above proves every index in this loop exists.
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    applyScheduleEvent(state, events[seq]!)
+  }
+  return scheduleFoldView(state)
 }
 
 /**

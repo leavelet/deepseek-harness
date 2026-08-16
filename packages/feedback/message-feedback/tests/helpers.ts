@@ -8,6 +8,7 @@ import SessionStore, {
   SESSION_FORMAT_VERSION,
   Session,
   SessionId,
+  sessionLogCutFromEvents,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
@@ -114,7 +115,7 @@ class TestPersistence extends SessionPersistence {
   static inject = ['sessions']
 
   readonly durable = new Map<SessionId, SessionInspection>()
-  readonly logical = new Map<SessionId, SessionInspection>()
+  readonly logical = new Map<SessionId, { meta: SessionHeader; events: readonly SessionEvent[] }>()
   inspectFailure: Error | undefined
   inspectCalls = 0
   readFromCalls = 0
@@ -125,17 +126,21 @@ class TestPersistence extends SessionPersistence {
   create(_meta: SessionHeader): Promise<void> { return Promise.resolve() }
   append(_id: SessionId, _events: readonly SessionEvent[]): Promise<void> { return Promise.resolve() }
 
-  load(id: SessionId): Promise<SessionInspection> {
-    return this.readFrom(id, 0)
+  async load(id: SessionId): Promise<SessionInspection> {
+    const stored = await this.readFrom(id, 0)
+    return inspectionFromEvents(stored.meta, stored.events)
   }
 
   inspect(id: SessionId): Promise<SessionInspection> {
     this.inspectCalls += 1
     if (this.inspectFailure !== undefined) return Promise.reject(this.inspectFailure)
     const explicit = this.logical.get(id)
-    if (explicit !== undefined) return Promise.resolve(explicit)
+    if (explicit !== undefined) return Promise.resolve(inspectionFromEvents(explicit.meta, explicit.events))
     const live = this.ctx.sessions.get(id)
-    if (live !== undefined) return Promise.resolve({ meta: live.header, events: live.events })
+    if (live !== undefined) {
+      const log = live.readLog()
+      return Promise.resolve({ meta: live.header, log, events: log.materialize() })
+    }
     const stored = this.durable.get(id)
     return stored === undefined
       ? Promise.reject(new Error(`test persistence: session '${id}' not found`))
@@ -151,7 +156,7 @@ class TestPersistence extends SessionPersistence {
     const stored = this.durable.get(id)
     return stored === undefined
       ? Promise.reject(new Error(`test persistence: session '${id}' not found`))
-      : { meta: stored.meta, events: stored.events.filter(event => event.seq >= fromSeq) }
+      : { meta: stored.meta, events: [...stored.log.values(fromSeq)] }
   }
 
   list(): Promise<SessionHeader[]> {
@@ -162,17 +167,27 @@ class TestPersistence extends SessionPersistence {
     await this.onListSnapshots?.()
     return [...this.durable.values()].map((value, index) => ({
       header: value.meta,
-      revision: SessionPersistenceRevision(`test:${index}:${value.events.length}`),
+      revision: SessionPersistenceRevision(`test:${index}:${value.log.length}`),
     }))
   }
 
   persist(session: Session): void {
-    this.durable.set(session.id, { meta: session.header, events: session.events })
+    const log = session.readLog()
+    this.durable.set(session.id, { meta: session.header, log, events: log.materialize() })
   }
 
-  setDurable(inspection: SessionInspection): void {
-    this.durable.set(inspection.meta.id, inspection)
+  setDurable(source: { meta: SessionHeader; events: readonly SessionEvent[] }): void {
+    this.durable.set(source.meta.id, inspectionFromEvents(source.meta, source.events))
   }
+}
+
+/** Adapt one expanded test fixture to the production inspection contract. */
+function inspectionFromEvents(
+  meta: SessionHeader,
+  events: readonly SessionEvent[],
+): SessionInspection {
+  const log = sessionLogCutFromEvents(events)
+  return { meta, log, events: log.materialize() }
 }
 
 export interface TestHarness {

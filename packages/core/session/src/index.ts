@@ -8,6 +8,8 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import { isAbsolute } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { scheduler } from 'node:timers/promises'
 import { deepFreeze } from '@deepseek-ai/dsh-llm'
 import { scopeOf, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
@@ -18,7 +20,15 @@ import type { CreateSessionOptions, EpochHeader, PrepareSessionOptions, RequestC
 import { snapshotJsonValue } from './json.ts'
 import { deriveEventMessage, SurfaceManager } from './surface.ts'
 import type { SessionSurface } from './surface.ts'
-import { foldRequestHeader } from './request-header.ts'
+import { canonicalHeader } from './request-header.ts'
+import { PackedSessionLog } from './packed-log.ts'
+import {
+  adoptStorageRecord,
+  isChunkRow,
+  storageRecordLength,
+  storageRecordStart,
+} from './chunk-rows.ts'
+import type { StorageRecord } from './chunk-rows.ts'
 
 export * from './types.ts'
 export { SessionPreparation } from './preparation.ts'
@@ -26,8 +36,23 @@ export type { SessionPreparationOptions } from './preparation.ts'
 export type { AssistantMessage, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 export { isJsonValue, snapshotJsonValue } from './json.ts'
 export type { JsonValue } from './json.ts'
-export { interruptedTurnClosers, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from './repair.ts'
-export { decodeStorageRecord, packChunkRuns } from './chunk-rows.ts'
+export {
+  interruptedTurnClosers,
+  interruptedTurnClosersFromLog,
+  interruptedTurnClosersFromRecords,
+  TOOL_NOT_STARTED,
+  TOOL_OUTCOME_UNKNOWN,
+} from './repair.ts'
+export {
+  adoptStorageRecord,
+  decodeStorageRecord,
+  isChunkRow,
+  packChunkRuns,
+  storageRecordLength,
+  storageRecordStart,
+  storageRecordValues,
+  storageRecordsValues,
+} from './chunk-rows.ts'
 export type { ChunkRow, StorageRecord } from './chunk-rows.ts'
 export type { SessionSurface, SurfaceFoldReplacement, SurfaceFoldResult } from './surface.ts'
 export { deriveEventMessage, foldSurface, isAppendSurfaceEvent, isReplacementSurfaceEvent, isSurfaceEvent, isSurfaceEligibleType } from './surface.ts'
@@ -411,8 +436,390 @@ interface SessionEntry {
   detach(): void
 }
 
+/** One contiguous assistant-chunk interval sharing a turn and step. */
+export interface SessionChunkRun {
+  /** Inclusive first logical event sequence. */
+  readonly from: number
+  /** Exclusive logical event sequence. */
+  readonly to: number
+  /** Owning turn carried by every chunk in the interval. */
+  readonly turn: number
+  /** Owning step carried by every chunk in the interval. */
+  readonly step: number
+}
+
 /** Store attachment for the append path; module-private to keep Session store-agnostic publicly. */
 const attachments = new WeakMap<Session, SessionEntry>()
+
+/**
+ * Immutable view of one captured prefix of a Session log.
+ *
+ * The cut does not grow after later appends. Point reads and iterators do not
+ * allocate an event array; callers that require one request it explicitly with
+ * {@link SessionLogCut.materialize}.
+ */
+export interface SessionLogCut {
+  /** Number of events visible through this cut. */
+  readonly length: number
+
+  /**
+   * Read one event by sequence number.
+   * @param seq - non-negative safe integer sequence number.
+   * @returns the event, or `undefined` when `seq` is beyond this cut.
+   */
+  at(seq: number): SessionEvent | undefined
+
+  /**
+   * Iterate a half-open event range in ascending sequence order.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  values(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate a half-open event range in descending sequence order.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  reverseValues(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate selected event types in ascending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  valuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate selected event types in descending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  reverseValuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate contiguous assistant-chunk intervals without materializing their
+   * payload events. Adjacent chunks with the same turn and step form one run.
+   * Consumers that need chunk payloads must use {@link valuesOf} instead.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns immutable run summaries in ascending sequence order.
+   */
+  chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun>
+
+  /**
+   * Materialize a half-open event range as a frozen array.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns a frozen array containing only the selected events.
+   */
+  materialize(from?: number, to?: number): readonly SessionEvent[]
+}
+
+/**
+ * Capture an expanded immutable event array behind the {@link SessionLogCut}
+ * read interface. This is the adapter for persistence implementations whose
+ * native representation is already one event per element; packed Session logs
+ * return their own indexed cut instead.
+ *
+ * The outer array is copied and frozen. Event objects must already be immutable
+ * and contiguous because the adapter retains their references.
+ * @param events - immutable events in ascending contiguous sequence order.
+ * @returns a stable cut that never observes later array mutations.
+ */
+export function sessionLogCutFromEvents(events: readonly SessionEvent[]): SessionLogCut {
+  const captured = Object.freeze([...events])
+  for (let seq = 0; seq < captured.length; seq += 1) {
+    if (captured[seq]?.seq !== seq) {
+      throw new Error(`session log event at index ${String(seq)} has seq ${String(captured[seq]?.seq)}`)
+    }
+  }
+  return Object.freeze({
+    length: captured.length,
+    at(seq: number): SessionEvent | undefined {
+      assertLogSeq(seq)
+      return captured[seq]
+    },
+    values(from?: number, to?: number): Iterable<SessionEvent> {
+      const [start, end] = logRange(captured.length, from, to)
+      return (function* (): Generator<SessionEvent> {
+        for (let seq = start; seq < end; seq += 1) yield captured[seq] as SessionEvent
+      })()
+    },
+    reverseValues(from?: number, to?: number): Iterable<SessionEvent> {
+      const [start, end] = logRange(captured.length, from, to)
+      return (function* (): Generator<SessionEvent> {
+        for (let seq = end - 1; seq >= start; seq -= 1) yield captured[seq] as SessionEvent
+      })()
+    },
+    valuesOf<T extends SessionEventType>(
+      types: readonly T[],
+      from?: number,
+      to?: number,
+    ): Iterable<SessionEvent<T>> {
+      const [start, end] = logRange(captured.length, from, to)
+      const selected = new Set<SessionEventType>(types)
+      return (function* (): Generator<SessionEvent<T>> {
+        for (let seq = start; seq < end; seq += 1) {
+          const event = captured[seq] as SessionEvent
+          if (selected.has(event.type)) yield event as SessionEvent<T>
+        }
+      })()
+    },
+    reverseValuesOf<T extends SessionEventType>(
+      types: readonly T[],
+      from?: number,
+      to?: number,
+    ): Iterable<SessionEvent<T>> {
+      const [start, end] = logRange(captured.length, from, to)
+      const selected = new Set<SessionEventType>(types)
+      return (function* (): Generator<SessionEvent<T>> {
+        for (let seq = end - 1; seq >= start; seq -= 1) {
+          const event = captured[seq] as SessionEvent
+          if (selected.has(event.type)) yield event as SessionEvent<T>
+        }
+      })()
+    },
+    chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun> {
+      const [start, end] = logRange(captured.length, from, to)
+      return (function* (): Generator<SessionChunkRun> {
+        let pending: { from: number; to: number; turn: number; step: number } | undefined
+        const flush = function* (): Generator<SessionChunkRun> {
+          if (pending !== undefined) {
+            yield Object.freeze(pending)
+            pending = undefined
+          }
+        }
+        for (let seq = start; seq < end; seq += 1) {
+          const event = captured[seq] as SessionEvent
+          if (event.type !== 'assistant/chunk') {
+            yield* flush()
+            continue
+          }
+          if (pending !== undefined
+            && pending.to === seq
+            && pending.turn === event.data.turn
+            && pending.step === event.data.step) {
+            pending.to = seq + 1
+          } else {
+            yield* flush()
+            pending = { from: seq, to: seq + 1, turn: event.data.turn, step: event.data.step }
+          }
+        }
+        yield* flush()
+      })()
+    },
+    materialize(from?: number, to?: number): readonly SessionEvent[] {
+      const [start, end] = logRange(captured.length, from, to)
+      return start === 0 && end === captured.length
+        ? captured
+        : Object.freeze(captured.slice(start, end))
+    },
+  })
+}
+
+/** Validate one point read before indexing the private log. */
+function assertLogSeq(seq: number): void {
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new RangeError(`session log seq must be a non-negative safe integer, got ${String(seq)}`)
+  }
+}
+
+/** Resolve and validate a half-open range against one captured log length. */
+function logRange(length: number, from = 0, to = length): readonly [number, number] {
+  if (!Number.isSafeInteger(from)
+    || !Number.isSafeInteger(to)
+    || from < 0
+    || from > to
+    || to > length) {
+    throw new RangeError(
+      `session log range [${String(from)}, ${String(to)}) must satisfy 0 <= from <= to <= ${String(length)} with safe integers`,
+    )
+  }
+  return [from, to]
+}
+
+/** Packed-log cut; the captured logical length hides every later append. */
+class PackedSessionLogCut implements SessionLogCut {
+  constructor(
+    private readonly log: PackedSessionLog,
+    public readonly length: number,
+  ) {
+    Object.freeze(this)
+  }
+
+  at(seq: number): SessionEvent | undefined {
+    assertLogSeq(seq)
+    return seq < this.length ? this.log.at(seq) : undefined
+  }
+
+  values(from?: number, to?: number): Iterable<SessionEvent> {
+    const [start, end] = logRange(this.length, from, to)
+    return this.log.values(start, end)
+  }
+
+  reverseValues(from?: number, to?: number): Iterable<SessionEvent> {
+    const [start, end] = logRange(this.length, from, to)
+    return this.log.reverseValues(start, end)
+  }
+
+  valuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>> {
+    const [start, end] = logRange(this.length, from, to)
+    return this.log.valuesOf(types, start, end)
+  }
+
+  reverseValuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>> {
+    const [start, end] = logRange(this.length, from, to)
+    return this.log.reverseValuesOf(types, start, end)
+  }
+
+  chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun> {
+    const [start, end] = logRange(this.length, from, to)
+    return this.log.chunkRuns(start, end)
+  }
+
+  materialize(from?: number, to?: number): readonly SessionEvent[] {
+    const [start, end] = logRange(this.length, from, to)
+    if (start !== 0 || end !== this.length) {
+      return Object.freeze([...this.log.values(start, end)])
+    }
+    let snapshot = packedCutMaterializations.get(this)
+    if (snapshot === undefined) {
+      snapshot = Object.freeze([...this.log.values(0, this.length)])
+      packedCutMaterializations.set(this, snapshot)
+    }
+    return snapshot
+  }
+}
+
+/** Reuse one complete expansion for every consumer of the same immutable cut. */
+const packedCutMaterializations = new WeakMap<PackedSessionLogCut, readonly SessionEvent[]>()
+
+/** Internal CPU budget before a cold packed-log restore yields to host I/O. */
+const RESTORE_YIELD_INTERVAL_MS = 10
+
+interface RestoredSessionState {
+  readonly log: PackedSessionLog
+  readonly surfaceManager: SurfaceManager
+}
+
+/** Validate and commit one logical seed event into an unpublished Session state. */
+function acceptSeedEventInto(
+  log: PackedSessionLog,
+  surfaceManager: SurfaceManager,
+  source: SessionEvent,
+  index: number,
+  mode: 'snapshot' | 'restore',
+): void {
+  // The seed is a persistence/replay boundary: validate and detach the
+  // complete event in one lossless-JSON pass unless ownership transferred.
+  const snapshot = mode === 'restore' ? source : snapshotJsonValue(source)
+  if (snapshot === undefined) {
+    throw new Error(`seed event at index ${index} is not losslessly JSON-serializable`)
+  }
+  assertSessionEventEnvelope(snapshot, index)
+  assertSupportedRequestHeader(snapshot.type, snapshot.data, `seed event at index ${index}`)
+  if (snapshot.seq !== index) {
+    throw new Error(`seed event at index ${index} has seq ${snapshot.seq} (expected ${index}); seed must be contiguous from 0`)
+  }
+  try {
+    surfaceManager.validateNext(snapshot)
+  } catch (error: unknown) {
+    throw new Error(`invalid seed event at index ${index}: ${error instanceof Error ? error.message : 'invalid surface metadata'}`)
+  }
+  const accepted = mode === 'restore' ? freezeRestoredObject(snapshot) : deepFreeze(snapshot)
+  log.append(accepted)
+  surfaceManager.commitNext(accepted)
+}
+
+/** Transfer one parser-owned storage record into an unpublished Session state. */
+function acceptStorageRecordInto(
+  state: RestoredSessionState,
+  records: StorageRecord[],
+  recordIndex: number,
+): void {
+  const source = records[recordIndex] as StorageRecord
+  // Release the parser's slot as soon as the private log retains or merges the
+  // record so a cooperative restore does not keep both representations alive.
+  Reflect.deleteProperty(records, recordIndex)
+  const record = adoptStorageRecord(source)
+  if (!isChunkRow(record)) {
+    acceptSeedEventInto(state.log, state.surfaceManager, record, state.log.length, 'restore')
+    return
+  }
+  const start = storageRecordStart(record)
+  if (start !== state.log.length) {
+    throw new Error(`seed event at index ${state.log.length} has seq ${start} (expected ${state.log.length}); seed must be contiguous from 0`)
+  }
+  const end = start + storageRecordLength(record)
+  state.log.adopt(record)
+  state.surfaceManager.commitNonSurfaceRange('assistant/chunk', start, end)
+}
+
+/** Finish parser-owned records and recovery events into one private packed state. */
+function finishRestoredState(
+  state: RestoredSessionState,
+  tail: readonly SessionEvent[],
+): RestoredSessionState {
+  state.log.sealAdoptedTail()
+  for (const source of tail) {
+    acceptSeedEventInto(state.log, state.surfaceManager, source, state.log.length, 'restore')
+  }
+  return state
+}
+
+/** Restore parser-owned records synchronously for compatibility callers. */
+function restoreStorageRecords(
+  records: StorageRecord[],
+  tail: readonly SessionEvent[],
+): RestoredSessionState {
+  const log = new PackedSessionLog()
+  const state = { log, surfaceManager: new SurfaceManager(log) }
+  for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+    acceptStorageRecordInto(state, records, recordIndex)
+  }
+  return finishRestoredState(state, tail)
+}
+
+/** Restore parser-owned records while bounding uninterrupted host-thread work. */
+async function restoreStorageRecordsCooperatively(
+  records: StorageRecord[],
+  tail: readonly SessionEvent[],
+): Promise<RestoredSessionState> {
+  const log = new PackedSessionLog()
+  const state = { log, surfaceManager: new SurfaceManager(log) }
+  let yieldDeadline = performance.now() + RESTORE_YIELD_INTERVAL_MS
+  for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+    acceptStorageRecordInto(state, records, recordIndex)
+    if (recordIndex + 1 < records.length && performance.now() >= yieldDeadline) {
+      await scheduler.yield()
+      yieldDeadline = performance.now() + RESTORE_YIELD_INTERVAL_MS
+    }
+  }
+  return finishRestoredState(state, tail)
+}
 
 /**
  * An event-sourced session: an append-only log of {@link SessionEvent}s.
@@ -423,9 +830,9 @@ const attachments = new WeakMap<Session, SessionEntry>()
  * @typert object
  */
 export class Session {
-  private log: SessionEvent[] = []
+  private readonly log: PackedSessionLog
   /** Single incremental owner of surface acceptance and projection state. */
-  private readonly surfaceManager = new SurfaceManager(this.log)
+  private readonly surfaceManager: SurfaceManager
 
   /** The ordered surface over this session's event log. */
   get surface(): SessionSurface {
@@ -496,16 +903,61 @@ export class Session {
     return new Session(id, seed, header, 'restore')
   }
 
+  /**
+   * Restore a detached session by taking ownership of validated storage
+   * records. Packed chunk rows remain packed while Session revalidates their
+   * encoding, logical sequence range, and the surrounding event stream.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical events appended after the records, such as
+   * deterministic crash-recovery closers.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static fromRestoreRecords(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Session {
+    validateRestoredSessionHeader(id, header)
+    return new Session(id, undefined, header, 'restore', restoreStorageRecords(records, tail))
+  }
+
+  /**
+   * Restore parser-owned storage records without monopolizing the host event
+   * loop. The result is identical to {@link fromRestoreRecords}; only the
+   * unpublished construction phase yields between bounded record batches.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical recovery events appended after the records.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static async fromRestoreRecordsAsync(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Promise<Session> {
+    validateRestoredSessionHeader(id, header)
+    const restored = await restoreStorageRecordsCooperatively(records, tail)
+    return new Session(id, undefined, header, 'restore', restored)
+  }
+
   private constructor(
     id: SessionId,
     seed?: readonly SessionEvent[],
     header?: SessionHeader,
     mode: 'snapshot' | 'restore' = 'snapshot',
+    restoredState?: RestoredSessionState,
   ) {
+    this.log = restoredState?.log ?? new PackedSessionLog()
+    this.surfaceManager = restoredState?.surfaceManager ?? new SurfaceManager(this.log)
     const restoredHeader = mode === 'restore'
       ? validateRestoredSessionHeader(id, header)
       : undefined
-    if (seed !== undefined) {
+    if (restoredState === undefined && seed !== undefined) {
       // Validate the seed to the SAME invariants `append` enforces, so a
       // replay/fork (`ctx.sessions.create(id, { seed })`) cannot construct a
       // live log that no persistence backend could store: each event's `data`
@@ -513,28 +965,7 @@ export class Session {
       // `seq = log.length` contract the whole system relies on). Without this,
       // a bad seed would surface only later as a backend rejection or a silent
       // divergence between the live log and disk.
-      for (const [index, source] of seed.entries()) {
-        // The seed is a persistence/replay boundary: validate and detach the
-        // complete event in one lossless-JSON pass.
-        const snapshot = mode === 'restore' ? source : snapshotJsonValue(source)
-        if (snapshot === undefined) {
-          throw new Error(`seed event at index ${index} is not losslessly JSON-serializable`)
-        }
-        assertSessionEventEnvelope(snapshot, index)
-        assertSupportedRequestHeader(snapshot.type, snapshot.data, `seed event at index ${index}`)
-        if (snapshot.seq !== index) {
-          throw new Error(`seed event at index ${index} has seq ${snapshot.seq} (expected ${index}); seed must be contiguous from 0`)
-        }
-        // A seed is accepted incrementally through the same transition as a
-        // live append and a full-log fold. The candidate is planned before it
-        // enters `log`, so a failure cannot partially mutate the surface.
-        try {
-          this.surfaceManager.validateNext(snapshot)
-        } catch (error: unknown) {
-          throw new Error(`invalid seed event at index ${index}: ${error instanceof Error ? error.message : 'invalid surface metadata'}`)
-        }
-        this.log.push(mode === 'restore' ? freezeRestoredObject(snapshot) : deepFreeze(snapshot))
-      }
+      for (const [index, source] of seed.entries()) this.acceptSeedEvent(source, index, mode)
     }
     this.firstLiveSeq = this.log.length
     this.header = restoredHeader ?? snapshotSessionHeader(id, header)
@@ -542,13 +973,35 @@ export class Session {
     // captures the creation seed: no load-time write. Re-marking is skipped
     // because a cold session is resumed on first touch, so repeatedly opening
     // one must not grow its log per open.
-    if (seed !== undefined && this.log.at(-1)?.type !== 'session/end-seed') {
+    if ((seed !== undefined || restoredState !== undefined)
+      && this.log.at(this.log.length - 1)?.type !== 'session/end-seed') {
       this.append('session/end-seed', {})
     }
   }
 
+  /** Validate and commit one logical seed event at the current log end. */
+  private acceptSeedEvent(
+    source: SessionEvent,
+    index: number,
+    mode: 'snapshot' | 'restore',
+  ): void {
+    acceptSeedEventInto(this.log, this.surfaceManager, source, index, mode)
+  }
+
   /** Cached immutable public snapshot of the private append-only log. */
   private eventsSnapshot: readonly SessionEvent[] | undefined
+
+  /** Cached O(1) cut of the current log end. */
+  private logCut: SessionLogCut | undefined
+
+  /**
+   * Capture the current log end without materializing an event array.
+   * @returns an immutable point/range reader that does not grow after append.
+   */
+  readLog(): SessionLogCut {
+    this.logCut ??= new PackedSessionLogCut(this.log, this.log.length)
+    return this.logCut
+  }
 
   /**
    * An immutable snapshot of the append-only event log. The snapshot is reused
@@ -557,7 +1010,7 @@ export class Session {
    * cast nor ordinary JavaScript can rewrite durable history.
    */
   get events(): readonly SessionEvent[] {
-    this.eventsSnapshot ??= Object.freeze([...this.log])
+    this.eventsSnapshot ??= this.readLog().materialize()
     return this.eventsSnapshot
   }
 
@@ -640,8 +1093,10 @@ export class Session {
       if (entry !== undefined) {
         callbacks = collectSessionCallbacks(entry.emitCtx, [entry.carrier, 'session/event', ...callbackArgs])
       }
-      this.log.push(event as SessionEvent)
+      this.log.append(event as SessionEvent)
+      this.surfaceManager.commitNext(event as SessionEvent)
       this.eventsSnapshot = undefined
+      this.logCut = undefined
       if (callbacks !== undefined && entry !== undefined) {
         invokeContainedSessionObservers(entry.emitCtx, 'session/event', entry.id, callbackArgs, callbacks)
       }
@@ -663,17 +1118,22 @@ export class Session {
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The live, incrementally-maintained
-   * form of `foldRequestHeader(session.events)`: each header event is folded
-   * once, when first seen, so a per-step read costs O(new events).
+   * form of folding `session.readLog().valuesOf(['request/header'])`: each
+   * header event is folded once, when first seen, so a per-step read costs
+   * O(new events).
    * @returns the folded header, or undefined when no header event exists yet.
    */
   requestHeader(): EpochHeader | undefined {
     if (this.headerFoldSeq < this.log.length) {
+      let header = this.headerFold
+      for (const event of this.log.valuesOf(['request/header'], this.headerFoldSeq, this.log.length)) {
+        header = canonicalHeader(event.data.header)
+      }
       // Frozen on update: the fold is session state exposed by reference — a
       // consumer mutating it in place (instead of building a replacement)
       // would desync every later comparison against the log, so mutation
       // throws instead.
-      this.headerFold = deepFreeze(foldRequestHeader(this.log.slice(this.headerFoldSeq), this.headerFold))
+      this.headerFold = deepFreeze(header)
       this.headerFoldSeq = this.log.length
     }
     return this.headerFold
@@ -690,8 +1150,8 @@ export class Session {
    */
   requestContext(): RequestContext | undefined {
     if (this.contextFoldSeq < this.log.length) {
-      for (const event of this.log.slice(this.contextFoldSeq)) {
-        if (event.type === 'request/context') this.contextFold = deepFreeze({ ...event.data })
+      for (const event of this.log.valuesOf(['request/context'], this.contextFoldSeq, this.log.length)) {
+        this.contextFold = deepFreeze({ ...event.data })
       }
       this.contextFoldSeq = this.log.length
     }
@@ -732,11 +1192,14 @@ export class Session {
       this.derivedNodes = 0
       this.derivedGeneration = generation
     }
-    for (const seq of nodes.slice(this.derivedNodes)) {
-      // Surface sequences are built from this.log — seq is always a valid
-      // index by construction. The non-null assertion expresses that invariant.
-      // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq]!)
+    for (let index = this.derivedNodes; index < nodes.length; index += 1) {
+      const seq = nodes[index]
+      /* v8 ignore next -- loop bounds are derived from this same node array. */
+      if (seq === undefined) throw new Error(`session surface is missing node at index ${index}`)
+      const event = this.log.at(seq)
+      /* v8 ignore next -- surface nodes are validated seqs from this log. */
+      if (event === undefined) throw new Error(`session surface references missing event at seq ${seq}`)
+      const msg = this.deriveEventMessage(event)
       // A surface node is one of the five message-producing types, but an
       // empty-content assistant/message (a max-tokens step that hosts only
       // usage) derives to null and must not enter the transcript.
@@ -754,6 +1217,95 @@ export class Session {
    */
   deriveEventMessage(event: SessionEvent): Message | null {
     return deriveEventMessage(event)
+  }
+}
+
+interface SessionEventFoldCursor<State> {
+  readonly state: State
+  consumedEvents: number
+}
+
+/**
+ * Lazily cached incremental fold over each Session object's append-only log.
+ *
+ * A caller reads current state through {@link SessionEventFold.read} and passes
+ * committed `session/event` notifications to {@link SessionEventFold.advance}.
+ * Notification delivery stays lazy: an unread Session receives no cache entry,
+ * while an initialized fold consumes the delivered event directly and replays
+ * only a missed prefix. An event already consumed by an earlier listener-side
+ * read is ignored.
+ *
+ * The reducer owns transactional mutation. If it throws, it must leave `State`
+ * retryable because the fold advances its watermark only after the reducer
+ * returns successfully.
+ */
+export class SessionEventFold<State> {
+  private readonly cursors = new WeakMap<Session, SessionEventFoldCursor<State>>()
+  private readonly selectedTypes: readonly SessionEventType[]
+  private readonly eventTypes: ReadonlySet<SessionEventType>
+
+  /**
+   * @param createState - create empty derived state for one Session object.
+   * @param applyEvent - fold one event into that state without partial mutation on failure.
+   * @param eventTypes - exact event types the reducer consumes; other events advance only the watermark.
+   */
+  constructor(
+    private readonly createState: (session: Session) => State,
+    private readonly applyEvent: (state: State, event: SessionEvent, session: Session) => void,
+    eventTypes: readonly SessionEventType[],
+  ) {
+    this.eventTypes = new Set(eventTypes)
+    this.selectedTypes = [...this.eventTypes]
+  }
+
+  /**
+   * Replay an unseen suffix and return the current derived state.
+   * @param session - session whose durable tail is folded.
+   * @returns the cached mutable state owned by this fold.
+   */
+  read(session: Session): State {
+    let cursor = this.cursors.get(session)
+    if (cursor === undefined) {
+      cursor = { state: this.createState(session), consumedEvents: 0 }
+      this.cursors.set(session, cursor)
+    }
+    this.replay(session, cursor, session.seq)
+    return cursor.state
+  }
+
+  /**
+   * Consume one committed notification for an already initialized fold.
+   * @param session - session that published the event.
+   * @param event - committed event delivered by `session/event`.
+   */
+  advance(session: Session, event: SessionEvent): void {
+    const cursor = this.cursors.get(session)
+    if (cursor === undefined || event.seq < cursor.consumedEvents) return
+    this.replay(session, cursor, event.seq)
+    this.consume(cursor, session, event)
+  }
+
+  /** Replay selected event types in `[consumedEvents, end)` from one stable log cut. */
+  private replay(session: Session, cursor: SessionEventFoldCursor<State>, end: number): void {
+    if (cursor.consumedEvents >= end) return
+    const cut = session.readLog()
+    for (const event of cut.valuesOf(this.selectedTypes, cursor.consumedEvents, end)) {
+      cursor.consumedEvents = event.seq
+      this.apply(cursor, session, event)
+    }
+    cursor.consumedEvents = end
+  }
+
+  /** Apply a selected event or skip it while preserving the complete-log watermark. */
+  private consume(cursor: SessionEventFoldCursor<State>, session: Session, event: SessionEvent): void {
+    if (this.eventTypes.has(event.type)) this.apply(cursor, session, event)
+    else cursor.consumedEvents = event.seq + 1
+  }
+
+  /** Advance the watermark only after one successful reducer call. */
+  private apply(cursor: SessionEventFoldCursor<State>, session: Session, event: SessionEvent): void {
+    this.applyEvent(cursor.state, event, session)
+    cursor.consumedEvents += 1
   }
 }
 
@@ -1095,8 +1647,8 @@ export class SessionStore extends Service {
   }
 
   private _forkSeed(session: Session, requestedBoundary: number | undefined): SessionEvent[] {
-    const events = session.events
-    const lastEvent = events.at(-1)
+    const log = session.readLog()
+    const lastEvent = log.length === 0 ? undefined : log.at(log.length - 1)
     let boundary: number
     if (requestedBoundary !== undefined) {
       boundary = requestedBoundary
@@ -1110,23 +1662,26 @@ export class SessionStore extends Service {
         'INVALID_BOUNDARY',
       )
     }
-    if (boundary >= events.length) {
-      const lastSeq = events.at(-1)?.seq
+    if (boundary >= log.length) {
+      const lastSeq = lastEvent?.seq
       throw new SessionForkError(
         `fork boundary ${boundary} does not exist in session "${session.id}" (last seq: ${lastSeq ?? 'none'})`,
         'INVALID_BOUNDARY',
       )
     }
 
-    const boundaryEvent = events[boundary]
+    const boundaryEvent = log.at(boundary)
     if (boundaryEvent === undefined || boundaryEvent.seq !== boundary) {
       throw new SessionForkError(
         `fork boundary ${boundary} does not match a contiguous event seq in session "${session.id}"`,
         'INVALID_BOUNDARY',
       )
     }
-    const lastTurnBoundary = events.slice(0, boundary + 1)
-      .findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+    let lastTurnBoundary: SessionEvent<'turn/start' | 'turn/end'> | undefined
+    for (const event of log.reverseValuesOf(['turn/start', 'turn/end'], 0, boundary + 1)) {
+      lastTurnBoundary = event
+      break
+    }
     if (lastTurnBoundary?.type === 'turn/start') {
       throw new SessionForkError(
         `fork boundary ${boundary} in session "${session.id}" ends inside open turn ${lastTurnBoundary.data.turn}`,
@@ -1134,7 +1689,7 @@ export class SessionStore extends Service {
       )
     }
 
-    return events.slice(0, boundary + 1)
+    return [...log.values(0, boundary + 1)]
   }
 
   private _resolveForkSource(source: SessionForkSource): Session {

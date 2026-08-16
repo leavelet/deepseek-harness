@@ -5,8 +5,8 @@ import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, storageRecordsValues } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, StorageRecord } from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { logPath, scanLog, sessionDir, toHeaderLine, type JsonlCompression } from '../src/format.ts'
 import {
@@ -23,7 +23,9 @@ const roots: string[] = []
 const contexts: Context[] = []
 
 interface ZstdReaderInternals {
-  readZstdPrefix(buffer: Buffer, signal?: AbortSignal): Promise<{ events: SessionEvent[] }>
+  readZstdPrefix(buffer: Buffer, signal?: AbortSignal): Promise<{
+    log: { kind: 'packed'; records: StorageRecord[]; eventCount: number }
+  }>
 }
 
 type HeaderRead = (
@@ -484,6 +486,28 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     await expect(pending).rejects.toBe(reason)
   })
 
+  it('yields while scanning one oversized plaintext frame', async () => {
+    const root = await freshRoot()
+    const ctx = await mount(root)
+    const header = meta('cancel-zstd-large-frame')
+    const headerFrame = await compressZstdFrame(`${JSON.stringify(toHeaderLine(header))}\n`)
+    const event = {
+      type: 'turn/start',
+      seq: 0,
+      time: 1,
+      data: { turn: 1, padding: 'x'.repeat(1_100_000) },
+    }
+    const eventFrame = await compressZstdFrame(`${JSON.stringify(event)}\n`)
+    const controller = new AbortController()
+    const reason = new Error('cancel between JSONL scan slices')
+    const reader = ctx.sessionPersistence as unknown as ZstdReaderInternals
+    vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(501)
+    const pending = reader.readZstdPrefix(Buffer.concat([headerFrame, eventFrame]), controller.signal)
+    queueMicrotask(() => { controller.abort(reason) })
+
+    await expect(pending).rejects.toBe(reason)
+  })
+
   it('continues decoding every frame after a slice deadline yields', async () => {
     const root = await freshRoot()
     const ctx = await mount(root)
@@ -499,7 +523,8 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
 
     const prefix = await reader.readZstdPrefix(stream)
 
-    expect(prefix.events).toEqual(events)
+    expect(prefix.log.eventCount).toBe(events.length)
+    expect([...storageRecordsValues(prefix.log.records)]).toEqual(events)
   })
 
   it.each(['none', 'zstd'] as const)(

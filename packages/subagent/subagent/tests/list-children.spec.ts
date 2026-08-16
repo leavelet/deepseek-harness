@@ -134,6 +134,7 @@ const hostileProjectionDefinition: ProjectionDefinition<'subagentListHostileProb
   key: 'subagentListHostileProbe',
   schema: z.null(),
   init: () => ({}),
+  eventTypes: ['subagent/descriptor'],
   apply: (state, event) =>
     event.type === 'subagent/descriptor' && (event.data as { label?: string }).label === 'poison me'
       ? { poisoned: true }

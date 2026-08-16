@@ -1,7 +1,7 @@
 /** Package-owned durable clock-context invariants. @module @deepseek-ai/dsh-time-context/invariant */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionLogCut } from '@deepseek-ai/dsh-session'
 import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 import {
   deriveBrowserTimeZoneContext,
@@ -25,58 +25,54 @@ export const name = 'time-context-invariant'
 export const inject = ['invariants']
 
 /** Derive the open step boundary at which a time-context reading may append. */
-function preparationPosition(history: readonly SessionEvent[], fail: InvariantFailure): { turn: number; step: number } {
-  let openTurn: number | undefined
-  let openStep: number | undefined
+function preparationPosition(
+  history: SessionLogCut,
+  end: number,
+  fail: InvariantFailure,
+): { turn: number; step: number } {
+  let turnBoundary: SessionEvent<'turn/start' | 'turn/end'> | undefined
+  let stepBoundary: SessionEvent<'step/start' | 'step/end'> | undefined
   let requestStarted = false
-  for (const event of history) {
-    switch (event.type) {
-      case 'turn/start': {
-        openTurn = event.data.turn
-        openStep = undefined
-        requestStarted = false
-        break
-      }
-      case 'step/start': {
-        openStep = event.data.step
-        requestStarted = false
-        break
-      }
-      case 'request/header': {
-        requestStarted = true
-        break
-      }
-      case 'step/end': {
-        openStep = undefined
-        requestStarted = false
-        break
-      }
-      case 'turn/end': {
-        openTurn = undefined
-        openStep = undefined
-        requestStarted = false
-        break
-      }
-      default:
-        break
+  for (const event of history.reverseValuesOf([
+    'turn/start',
+    'turn/end',
+    'step/start',
+    'step/end',
+    'request/header',
+  ], 0, end)) {
+    if (turnBoundary === undefined && (event.type === 'turn/start' || event.type === 'turn/end')) {
+      turnBoundary = event
     }
+    if (stepBoundary === undefined) {
+      if (event.type === 'request/header') requestStarted = true
+      if (event.type === 'step/start' || event.type === 'step/end') stepBoundary = event
+    }
+    if (turnBoundary !== undefined && stepBoundary !== undefined) break
   }
-  if (openTurn === undefined) fail('time-context reading must be appended inside an open turn')
-  if (openStep === undefined) fail('time-context reading must follow step/start')
+  if (turnBoundary?.type !== 'turn/start') fail('time-context reading must be appended inside an open turn')
+  if (stepBoundary?.type !== 'step/start') fail('time-context reading must follow step/start')
   if (requestStarted) fail('time-context reading must precede request/header')
-  return { turn: openTurn, step: openStep }
+  return { turn: turnBoundary.data.turn, step: stepBoundary.data.step }
 }
 
 /** Collect the entered user messages belonging to one open turn. */
-function requestMessages(history: readonly SessionEvent[], turn: number) {
-  const start = history.findLastIndex(event => event.type === 'turn/start' && event.data.turn === turn)
-  return history.slice(start + 1)
-    .flatMap(event => event.type === 'user/message' ? [event.data] : [])
+function requestMessages(history: SessionLogCut, end: number, turn: number) {
+  let start = -1
+  for (const event of history.reverseValuesOf(['turn/start'], 0, end)) {
+    if (event.data.turn === turn) {
+      start = event.seq
+      break
+    }
+  }
+  const messages = []
+  for (const event of history.valuesOf(['user/message'], start + 1, end)) messages.push(event.data)
+  return messages
 }
 
 /** Validate one plugin-attributed time reading against its session position and timestamp. */
 function validateReading(
-  history: readonly SessionEvent[],
+  history: SessionLogCut,
+  end: number,
   event: SessionEvent<'user/message'>,
   fail: InvariantFailure,
 ): void {
@@ -99,7 +95,7 @@ function validateReading(
   if (!Number.isSafeInteger(turn) || turn < 1 || !Number.isSafeInteger(step) || step < 1) {
     fail('time-context turn and step must be positive safe integers')
   }
-  const expected = preparationPosition(history, fail)
+  const expected = preparationPosition(history, end, fail)
   if (turn !== expected.turn || step !== expected.step) {
     fail(`time-context reading names turn ${turn}/step ${step}, expected turn ${expected.turn}/step ${expected.step}`)
   }
@@ -124,7 +120,7 @@ function validateReading(
     fail('time-context source must carry only the exact snapshot text, not request authority')
   }
   const renderedBrowserContext = match[4]
-  const browserContext = deriveBrowserTimeZoneContext(requestMessages(history, turn))
+  const browserContext = deriveBrowserTimeZoneContext(requestMessages(history, end, turn))
   const expectedBrowserContext = renderBrowserTimeZoneContext(browserContext)
   if (renderedBrowserContext !== expectedBrowserContext) {
     fail('time-context browser-zone text does not match current-turn user messages')
@@ -161,11 +157,11 @@ function validateReading(
 /* jscpd:ignore-start -- package companions share replay and dispatch plumbing */
 /** Validate all package-owned readings already present in one session. */
 function validateSession(session: Session, fail: InvariantFailure): void {
-  for (const [index, event] of session.events.entries()) {
-    if (event.type !== 'user/message'
-      || event.data.source.kind !== 'plugin'
+  const history = session.readLog()
+  for (const event of history.valuesOf(['user/message'])) {
+    if (event.data.source.kind !== 'plugin'
       || event.data.source.plugin !== SOURCE_NAME) continue
-    validateReading(session.events.slice(0, index), event, fail)
+    validateReading(history, event.seq, event, fail)
   }
 }
 
@@ -179,7 +175,8 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
     if (event.type !== 'user/message'
       || event.data.source.kind !== 'plugin'
       || event.data.source.plugin !== SOURCE_NAME) return
-    validateReading(session.events, event, fail)
+    const history = session.readLog()
+    validateReading(history, history.length, event, fail)
   }, { global: true })
 }, { inject: ['sessions'] })
 /* jscpd:ignore-end */

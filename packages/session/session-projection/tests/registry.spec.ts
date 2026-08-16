@@ -7,11 +7,11 @@
  * removal of registrations and change listeners (HMR safety).
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import SessionStore from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionLogCut } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 
@@ -34,6 +34,7 @@ const marksUnit = (): ProjectionDefinition<'test/marks', MarksState> => ({
   key: 'test/marks',
   schema: z.object({ marks: z.array(z.string()) }),
   init: () => null,
+  eventTypes: ['test/mark'],
   apply: (state, event) => (event.type === 'test/mark' ? (event).data : state),
   view: state => state ?? { marks: [] },
   stateVersion: 1,
@@ -44,6 +45,7 @@ const countUnit = (): ProjectionDefinition<'test/count', number> => ({
   key: 'test/count',
   schema: z.number().int().nonnegative(),
   init: () => 0,
+  eventTypes: 'all',
   apply: state => state + 1,
   view: state => state,
   stateVersion: 1,
@@ -78,6 +80,39 @@ describe('SessionProjectionRegistry drive', () => {
     // The lazily-built cell then continues on the live drive path.
     mark(session, ['after'])
     expect(ctx.sessionProjections.snapshot(session).values['test/marks']).toEqual({ marks: ['after'] })
+  })
+
+  it('initializes every missing selected-type unit through one indexed log scan', async () => {
+    const { ctx, session } = await harness()
+    mark(session, ['a'])
+    session.append('turn/start', { turn: 1 })
+    mark(session, ['b'])
+    const base = session.readLog()
+    const values = vi.fn((from?: number, to?: number) => base.values(from, to))
+    const valuesOf = vi.fn()
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values,
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => {
+        valuesOf(types, from, to)
+        return base.valuesOf(types, from, to)
+      },
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize: (from, to) => base.materialize(from, to),
+    }
+    vi.spyOn(session, 'readLog').mockReturnValue(tracked)
+
+    ctx.sessionProjections.register(marksUnit())
+    ctx.sessionProjections.register({ ...countUnit(), eventTypes: ['test/mark'] })
+    const snapshot = ctx.sessionProjections.snapshot(session)
+
+    expect(snapshot.values['test/marks']).toEqual({ marks: ['b'] })
+    expect(snapshot.values['test/count']).toBe(2)
+    expect(valuesOf).toHaveBeenCalledTimes(1)
+    expect(values).not.toHaveBeenCalled()
   })
 
   it('serves init-derived state and asOfSeq -1 for an empty log', async () => {
@@ -283,6 +318,113 @@ describe('SessionProjectionRegistry drive', () => {
     expect(checkpoint['test/count']).toEqual({ ver: 1, seq: 4, val: 5 })
   })
 
+  it('restoreLog uses the type index when every registered unit names its inputs', async () => {
+    const { ctx, session } = await harness()
+    ctx.sessionProjections.register(marksUnit())
+    mark(session, ['first'])
+    session.append('turn/start', { turn: 1 })
+    mark(session, ['last'])
+    const base = session.readLog()
+    const values = vi.fn((from?: number, to?: number) => base.values(from, to))
+    const valuesOf = vi.fn()
+    const materialize = vi.fn((from?: number, to?: number) => base.materialize(from, to))
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values,
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => {
+        valuesOf(types, from, to)
+        return base.valuesOf(types, from, to)
+      },
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize,
+    }
+
+    const restored = ctx.sessionProjections.restoreLog({}, tracked)
+
+    expect(restored.snapshot).toEqual({
+      asOfSeq: 2,
+      values: { 'test/marks': { marks: ['last'] } },
+    })
+    expect(valuesOf).toHaveBeenCalledExactlyOnceWith(['test/mark'], 0, 3)
+    expect(values).not.toHaveBeenCalled()
+    expect(materialize).not.toHaveBeenCalled()
+  })
+
+  it('restoreLog keeps each unit on its own watermark instead of widening an earlier scan', async () => {
+    const { ctx, session } = await harness()
+    ctx.sessionProjections.register(marksUnit())
+    ctx.sessionProjections.register(countUnit())
+    mark(session, ['first'])
+    session.append('turn/start', { turn: 1 })
+    mark(session, ['last'])
+    const base = session.readLog()
+    const values = vi.fn((from?: number, to?: number) => base.values(from, to))
+    const valuesOf = vi.fn()
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values,
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => {
+        valuesOf(types, from, to)
+        return base.valuesOf(types, from, to)
+      },
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize: (from, to) => base.materialize(from, to),
+    }
+
+    const restored = ctx.sessionProjections.restoreLog({
+      // This row must refold from zero.
+      'test/marks': { ver: 99, seq: 2, val: { marks: ['stale'] } },
+      // The all-events unit is already current and must not make that refold
+      // decode unrelated event types.
+      'test/count': { ver: 1, seq: 2, val: 3 },
+    }, tracked)
+
+    expect(restored.snapshot.values).toEqual({
+      'test/marks': { marks: ['last'] },
+      'test/count': 3,
+    })
+    expect(valuesOf).toHaveBeenCalledExactlyOnceWith(['test/mark'], 0, 3)
+    expect(values).not.toHaveBeenCalled()
+  })
+
+  it('restoreSession publishes checkpoint-backed cells atomically for later live reads', async () => {
+    const { ctx, session } = await harness()
+    mark(session, ['first'])
+    session.append('turn/start', { turn: 1 })
+    mark(session, ['last'])
+    ctx.sessionProjections.register(marksUnit())
+    const base = session.readLog()
+    const valuesOf = vi.fn()
+    vi.spyOn(session, 'readLog').mockReturnValue({
+      length: base.length,
+      at: seq => base.at(seq),
+      values: (from, to) => base.values(from, to),
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => {
+        valuesOf(types, from, to)
+        return base.valuesOf(types, from, to)
+      },
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize: (from, to) => base.materialize(from, to),
+    })
+
+    ctx.sessionProjections.restoreSession(session, {
+      'test/marks': { ver: 1, seq: 0, val: { marks: ['first'] } },
+    })
+
+    expect(valuesOf).toHaveBeenCalledExactlyOnceWith(['test/mark'], 1, 3)
+    valuesOf.mockClear()
+    expect(ctx.sessionProjections.snapshot(session).values['test/marks']).toEqual({ marks: ['last'] })
+    expect(valuesOf).not.toHaveBeenCalled()
+  })
+
   it('restore over a suffix folds only past each row watermark and serves an exact empty-tail cut', async () => {
     const { ctx } = await harness()
     ctx.sessionProjections.register(marksUnit())
@@ -354,6 +496,7 @@ describe('SessionProjectionRegistry drive', () => {
       key: 'test/marks',
       schema: z.object({ marks: z.array(z.string()) }),
       init: () => null as MarksState,
+      eventTypes: [],
       apply: state => state,
       // A Promise (what an accidentally-async view would return) is not the
       // declared shape: the boundary parse rejects it before it leaves.

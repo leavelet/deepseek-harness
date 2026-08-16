@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore, { sessionLogCutFromEvents, SessionId, type Session } from '@deepseek-ai/dsh-session'
 import { createUserMessage, ProviderRequestId } from '@deepseek-ai/dsh-llm'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import InvariantRegistry from '@deepseek-ai/dsh-invariants'
@@ -60,11 +60,13 @@ const always = {
 
 describe('llm-retry invariants', () => {
   it('has no provider without the requested open step or a route marker', () => {
-    expect(providerForOpenStep([], 1, 1)).toBeUndefined()
-    expect(providerForOpenStep([{
+    expect(providerForOpenStep(sessionLogCutFromEvents([]), 1, 1)).toBeUndefined()
+    expect(providerForOpenStep(sessionLogCutFromEvents([{
       type: 'step/start',
+      seq: 0,
+      time: 1,
       data: { turn: 1, step: 1 },
-    }] as never, 1, 1)).toBeUndefined()
+    }]), 1, 1)).toBeUndefined()
   })
 
   it('accepts successive bounded and unbounded records inside their open steps', async () => {

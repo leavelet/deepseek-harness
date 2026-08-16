@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore, { sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { TypertLookupFailure } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
@@ -36,6 +37,11 @@ function request<P>(payload: P): RpcRequest<P> {
 
 function header(id: string, createdAt: number, extra: Partial<SessionHeader> = {}): SessionHeader {
   return { version: 0, id: sid(id), createdAt, cwd: '/proj', ...extra }
+}
+
+function inspection(meta: SessionHeader, events: readonly SessionEvent[]) {
+  const log = sessionLogCutFromEvents(events)
+  return { meta, log, events: log.materialize() }
 }
 
 describe('sessions.list cold merge', () => {
@@ -265,6 +271,83 @@ describe('attached updatedAt tracks human prompts', () => {
 })
 
 describe('cold history recovery view', () => {
+  it('paginates a stable log cut without accessing the complete inspection view', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(UserQuestionService)
+    const sessionId = sid('session-cut-only-history')
+    const meta = header(sessionId, 1000)
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'bounded history' }],
+      source: { kind: 'user' },
+    })
+    const log = sessionLogCutFromEvents([{
+      type: 'user/message', seq: 0, time: 1, data: message, surfaceOp: 'append',
+    }])
+    ctx.provide('sessionPersistence', {
+      list: () => Promise.resolve([meta]),
+      inspect: () => Promise.resolve({
+        meta,
+        log,
+        get events(): readonly SessionEvent[] {
+          throw new Error('complete event materialization is forbidden in cold history')
+        },
+      }),
+      locate: () => undefined,
+    } as never)
+    const api = createApiProxy(ctx, {
+      defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+      cwd: '/tmp',
+    })
+
+    const history = await api.sessions.history(request({ sessionId, maxMessages: 10 }))
+
+    expect(history.result).toMatchObject({
+      ok: true,
+      value: { events: [{ event: { type: 'user/message', seq: 0 } }] },
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('restores the tail projection baseline through the persisted cache over the same log cut', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(UserQuestionService)
+    const sessionId = sid('session-cached-history')
+    const meta = header(sessionId, 1000)
+    const log = sessionLogCutFromEvents([{
+      type: 'user/message', seq: 0, time: 1,
+      data: createUserMessage({
+        content: [{ type: 'text', text: 'cached history' }],
+        source: { kind: 'user' },
+      }),
+      surfaceOp: 'append',
+    }])
+    ctx.provide('sessionPersistence', {
+      list: () => Promise.resolve([meta]),
+      inspect: () => Promise.resolve({ meta, log, events: log.materialize() }),
+      locate: () => undefined,
+    } as never)
+    const snapshotLog = vi.fn(() => ({ asOfSeq: 0, values: {} }))
+    ctx.provide('sessionProjectionCache', { snapshotLog } as never)
+    const registryRestore = vi.spyOn(ctx.sessionProjections, 'restoreLog')
+    const api = createApiProxy(ctx, {
+      defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+      cwd: '/tmp',
+    })
+
+    const history = await api.sessions.history(request({ sessionId, maxMessages: 10 }))
+
+    expect(history.result).toMatchObject({
+      ok: true,
+      value: { projections: { asOfSeq: 0, values: {} } },
+    })
+    expect(snapshotLog).toHaveBeenCalledExactlyOnceWith(meta, log)
+    expect(registryRestore).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
   it('shows in-memory interruption repair without activating the session', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
@@ -273,7 +356,10 @@ describe('cold history recovery view', () => {
     const meta = header(sessionId, 1000)
     const stored: StoredPrefix<never> = {
       meta,
-      events: [{ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } }],
+      log: {
+        kind: 'events',
+        events: [{ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } }],
+      },
       revision: SessionPersistenceRevision('history-recovery-test:1'),
     }
     const backend: PersistenceBackend<never> = {
@@ -333,7 +419,7 @@ describe('Remote Agent and Session lookup policy', () => {
     await ctx.plugin(UserQuestionService)
     const sessionId = sid('session-remote-cold')
     const meta = header(sessionId, 1000)
-    const inspect = vi.fn(() => Promise.resolve({ meta, events: [] as SessionEvent[] }))
+    const inspect = vi.fn(() => Promise.resolve(inspection(meta, [])))
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([meta]),
       inspect,
@@ -378,7 +464,7 @@ describe('Remote Agent and Session lookup policy', () => {
       parentSession: sid('session-parent'),
       origin: 'subagent',
     })
-    const inspect = vi.fn(() => Promise.resolve({ meta: coldMeta, events: [] as SessionEvent[] }))
+    const inspect = vi.fn(() => Promise.resolve(inspection(coldMeta, [])))
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([coldMeta]),
       inspect,
@@ -447,7 +533,7 @@ describe('subagent ownership fence', () => {
       },
       { type: 'turn/end', seq: 3, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
     ] as SessionEvent[]
-    const inspect = vi.fn(() => Promise.resolve({ meta, events }))
+    const inspect = vi.fn(() => Promise.resolve(inspection(meta, events)))
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([meta]),
       inspect,
@@ -504,7 +590,7 @@ describe('subagent ownership fence', () => {
     ] as SessionEvent[]
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({ meta, events }),
+      inspect: () => Promise.resolve(inspection(meta, events)),
       locate: () => undefined,
     } as never)
     // Stores whose headers predate `origin` classify a child only through the
@@ -769,7 +855,7 @@ describe('sessions.prompt synchronous rejection', () => {
     const meta: SessionHeader = header('race-resume', 1000)
     ctx.provide('sessionPersistence', {
       list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({ meta, events: [] as SessionEvent[] }),
+      inspect: () => Promise.resolve(inspection(meta, [])),
       locate: () => undefined,
     } as never)
     // The raced winner: a live parent-owned subagent publishes the identity

@@ -6,7 +6,7 @@ import {
 } from '../src/api/rpc.schema.ts'
 import { z } from 'zod'
 import {
-  contentBlockSchema, sessionCancelRequestSchema, sessionCancelValueSchema, sessionCreateRequestSchema,
+  contentBlockSchema, historyEntrySchema, sessionCancelRequestSchema, sessionCancelValueSchema, sessionCreateRequestSchema,
   sessionCreateValueSchema, sessionEventSchema, sessionHistoryRequestSchema, sessionHistoryValueSchema,
   sessionIdSchema, sessionListRequestSchema, sessionListValueSchema, sessionModelsRequestSchema,
   sessionModelsValueSchema, sessionPromptRequestSchema, sessionPromptValueSchema,
@@ -198,6 +198,14 @@ describe('sessions domain schemas', () => {
     expect(sessionCreateValueSchema.parse({ sessionId: 's1' }).sessionId).toBe('s1')
     expect(sessionHistoryRequestSchema.parse({ sessionId: 's1', beforeSeq: 3, maxMessages: 5 }).beforeSeq).toBe(3)
     expect(() => sessionHistoryRequestSchema.parse({ sessionId: 's1', maxMessages: 0 })).toThrow()
+    expect(historyEntrySchema.parse({
+      firstSeq: 2,
+      event: { type: 'assistant/chunk', seq: 4, time: 1, data: {} },
+    }).firstSeq).toBe(2)
+    expect(() => historyEntrySchema.parse({
+      firstSeq: 5,
+      event: { type: 'assistant/chunk', seq: 4, time: 1, data: {} },
+    })).toThrow(/firstSeq/)
     expect(sessionHistoryValueSchema.parse({
       events: [],
       hasMore: false,

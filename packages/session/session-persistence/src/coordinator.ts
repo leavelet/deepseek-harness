@@ -8,14 +8,26 @@
 import { Context } from '@deepseek-ai/cordis'
 import {
   adoptSessionEvent,
-  interruptedTurnClosers,
+  interruptedTurnClosersFromLog,
+  interruptedTurnClosersFromRecords,
+  isChunkRow,
   KNOWN_SESSION_EVENT_TYPES,
   SESSION_FORMAT_VERSION,
+  Session,
   SessionPreparation,
   snapshotJsonValue,
   snapshotSessionEvent,
+  storageRecordLength,
+  storageRecordsValues,
 } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionId, SessionHeader } from '@deepseek-ai/dsh-session'
+import type {
+  SessionEvent,
+  SessionEventType,
+  SessionHeader,
+  SessionId,
+  SessionLogCut,
+  StorageRecord,
+} from '@deepseek-ai/dsh-session'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { SessionInspection, SessionLocation } from './index.ts'
 import type { SessionPersistenceRevision } from './revision.ts'
@@ -95,13 +107,38 @@ export interface PersistenceCoordinatorOptions {
  * returns its value to {@link PersistenceBackend.commitRepair}; each backend
  * owns the marker type.
  */
-export interface StoredPrefix<TornMarker = unknown> {
+interface StoredPrefixBase<TornMarker> {
   meta: SessionHeader
-  events: SessionEvent[]
   /** Revision observed for exactly this detached prefix. */
   revision: SessionPersistenceRevision
   tornMarker?: TornMarker
 }
+
+/** Compact logical event source retained by a backend parser. */
+export interface PackedStoredLog {
+  readonly kind: 'packed'
+  /** Fresh validated storage records whose ownership transfers to Session. */
+  records: StorageRecord[]
+  /** Logical event count represented by `records`. */
+  eventCount: number
+}
+
+/** Ordinary detached event array returned by row-oriented backends. */
+export interface ExpandedStoredLog {
+  readonly kind: 'events'
+  events: SessionEvent[]
+}
+
+/** Exclusively owned logical log representation returned by a backend. */
+export type StoredLog = ExpandedStoredLog | PackedStoredLog
+
+/**
+ * A backend may return ordinary events or a validated packed representation.
+ * The packed path is coordinator-private: public inspections expose one
+ * logical {@link SessionLogCut}, with complete array materialization available
+ * only through its explicit compatibility view.
+ */
+export type StoredPrefix<TornMarker = unknown> = StoredPrefixBase<TornMarker> & { log: StoredLog }
 
 /**
  * A stored session's header plus the events at or past a requested seq — the
@@ -242,13 +279,91 @@ interface LiveSessionState {
 
 /** One validated cold source and the exact unpublished Session built from it. */
 interface PreparedSessionSource<TornMarker> {
-  readonly inspection: SessionInspection
+  readonly meta: SessionHeader
+  /** Logical durable cursor after in-memory recovery closers. */
+  readonly cursor: number
   readonly session: Session
   readonly revision: SessionPersistenceRevision
   /** Session length after constructor-owned seed markers were appended. */
   readonly sessionLength: number
   readonly tornMarker: TornMarker | undefined
   readonly closers: readonly SessionEvent[]
+  /** Created only when a caller explicitly requests the complete inspection. */
+  inspection?: SessionInspection
+}
+
+/** Materialize and cache the public complete-log view on explicit inspection. */
+function preparedInspection<TornMarker>(source: PreparedSessionSource<TornMarker>): SessionInspection {
+  source.inspection ??= sessionInspection(source.meta, prefixLogCut(source.session.readLog(), source.cursor))
+  return source.inspection
+}
+
+/** Validate one half-open range against a bounded inspection cut. */
+function inspectionRange(length: number, from = 0, to = length): readonly [number, number] {
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)
+    || from < 0 || from > to || to > length) {
+    throw new RangeError(`inspection log range [${String(from)}, ${String(to)}) is outside [0, ${length})`)
+  }
+  return [from, to]
+}
+
+/** Restrict a stable Session cut to the logical prefix represented by persistence. */
+function prefixLogCut(log: SessionLogCut, length: number): SessionLogCut {
+  if (length === log.length) return log
+  return Object.freeze({
+    length,
+    at(seq: number): SessionEvent | undefined {
+      if (!Number.isSafeInteger(seq) || seq < 0) {
+        throw new RangeError(`inspection log seq must be a non-negative safe integer, got ${String(seq)}`)
+      }
+      return seq < length ? log.at(seq) : undefined
+    },
+    values(from?: number, to?: number): Iterable<SessionEvent> {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.values(start, end)
+    },
+    reverseValues(from?: number, to?: number): Iterable<SessionEvent> {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.reverseValues(start, end)
+    },
+    valuesOf<T extends SessionEventType>(
+      types: readonly T[],
+      from?: number,
+      to?: number,
+    ): Iterable<SessionEvent<T>> {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.valuesOf(types, start, end)
+    },
+    reverseValuesOf<T extends SessionEventType>(
+      types: readonly T[],
+      from?: number,
+      to?: number,
+    ): Iterable<SessionEvent<T>> {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.reverseValuesOf(types, start, end)
+    },
+    chunkRuns(from?: number, to?: number) {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.chunkRuns(start, end)
+    },
+    materialize(from?: number, to?: number): readonly SessionEvent[] {
+      const [start, end] = inspectionRange(length, from, to)
+      return log.materialize(start, end)
+    },
+  })
+}
+
+/** Build an immutable inspection whose complete event-array compatibility view is lazy. */
+function sessionInspection(meta: SessionHeader, log: SessionLogCut): SessionInspection {
+  let events: readonly SessionEvent[] | undefined
+  return Object.freeze({
+    meta,
+    log,
+    get events(): readonly SessionEvent[] {
+      events ??= log.materialize()
+      return events
+    },
+  })
 }
 
 /** Collect the rejection reasons from a set of promises (none-throwing). */
@@ -261,32 +376,25 @@ async function settledErrors(promises: Iterable<Promise<unknown>>): Promise<unkn
   return errors
 }
 
-/** Whether a live session seed reproduces a persisted prefix exactly. */
-function seedCoversPrefix(seed: readonly SessionEvent[], prefix: readonly SessionEvent[]): boolean {
-  return prefix.length <= seed.length
-    && prefix.every((event, index) => {
-      const seedEvent = seed[index]
-      return seedEvent !== undefined && JSON.stringify(seedEvent) === JSON.stringify(event)
-    })
-}
-
 /** Reject events from an obsolete v0 vocabulary that this build cannot replay. */
-function assertSupportedEvents(events: readonly SessionEvent[], id: SessionId): void {
+function assertSupportedEvent(event: SessionEvent, id: SessionId): void {
   const legacyType: string = 'request/header-delta'
-  const legacy = events.find(event => event.type === legacyType)
-  if (legacy !== undefined) {
-    throw new Error(`session "${id}" contains unsupported legacy request/header-delta event at seq ${legacy.seq}`)
+  if (event.type === legacyType) {
+    throw new Error(`session "${id}" contains unsupported legacy request/header-delta event at seq ${event.seq}`)
   }
   const legacyModeType: string = 'mode/set'
-  const legacyMode = events.find(event => event.type === legacyModeType)
-  if (legacyMode !== undefined) {
-    throw new Error(`session "${id}" contains unsupported legacy mode/set event at seq ${legacyMode.seq}`)
+  if (event.type === legacyModeType) {
+    throw new Error(`session "${id}" contains unsupported legacy mode/set event at seq ${event.seq}`)
   }
-  const fallback = events.find(event => event.type === 'request/header'
-    && (event.data as { reason?: string }).reason === 'fallback')
-  if (fallback !== undefined) {
-    throw new Error(`session "${id}" contains unsupported legacy request/header reason "fallback" at seq ${fallback.seq}`)
+  if (event.type === 'request/header'
+    && (event.data as { reason?: string }).reason === 'fallback') {
+    throw new Error(`session "${id}" contains unsupported legacy request/header reason "fallback" at seq ${event.seq}`)
   }
+}
+
+/** Reject retired event vocabulary in one logical event stream. */
+function assertSupportedEvents(events: Iterable<SessionEvent>, id: SessionId): void {
+  for (const event of events) assertSupportedEvent(event, id)
 }
 
 /** Return an object record without widening arrays into message payloads. */
@@ -541,35 +649,65 @@ function eventMessageId(event: SessionEvent): PersistedMessageId | undefined {
   return typeof message?.['id'] === 'string' ? message['id'] as PersistedMessageId : undefined
 }
 
-/** Materialize stored events as upgraded, validated snapshots with immutable messages. */
-function snapshotStoredEvents(events: readonly SessionEvent[], id: SessionId): SessionEvent[] {
-  assertSupportedEvents(events, id)
+/** Stream upgraded, validated snapshots while retaining only legacy identity state. */
+function* snapshotStoredEventValues(
+  events: Iterable<SessionEvent>,
+  id: SessionId,
+): Generator<SessionEvent> {
   const messageIds = new Map<number, PersistedMessageId>()
-  return events.map((event) => {
+  for (const event of events) {
+    assertSupportedEvent(event, id)
     const migratedStart = migrateLegacyTurnStartEvent(event, id)
     const migratedTurn = migrateLegacyTurnEndEvent(migratedStart, id)
     const migratedSteering = migrateLegacySteeringEvent(migratedTurn, id)
     const snapshot = snapshotSessionEvent(migrateLegacyMessageEvent(migratedSteering, id, messageIds))
     const messageId = eventMessageId(snapshot)
     if (messageId !== undefined) messageIds.set(snapshot.seq, messageId)
-    return snapshot
-  })
+    yield snapshot
+  }
 }
 
-/** Upgrade and validate an exclusively owned backend result without copying it. */
-function adoptStoredEvents(events: SessionEvent[], id: SessionId): SessionEvent[] {
-  assertSupportedEvents(events, id)
+/** Materialize one explicit complete stored-event read. */
+function snapshotStoredEvents(events: Iterable<SessionEvent>, id: SessionId): SessionEvent[] {
+  return [...snapshotStoredEventValues(events, id)]
+}
+
+/** Upgrade an exclusively owned backend result without expanding packed rows. */
+function adoptStoredRecords<TornMarker>(
+  stored: StoredPrefix<TornMarker>,
+  id: SessionId,
+): { records: StorageRecord[]; eventCount: number } {
+  const records: StorageRecord[] = stored.log.kind === 'packed'
+    ? stored.log.records
+    : stored.log.events
+  const declaredCount = stored.log.kind === 'packed' ? stored.log.eventCount : records.length
   const messageIds = new Map<number, PersistedMessageId>()
-  for (const [index, event] of events.entries()) {
+  let eventCount = 0
+  for (const [index, record] of records.entries()) {
+    if (isChunkRow(record)) {
+      eventCount += storageRecordLength(record)
+      continue
+    }
+    assertSupportedEvent(record, id)
+    const event = record
     const migratedStart = migrateLegacyTurnStartEvent(event, id)
     const migratedTurn = migrateLegacyTurnEndEvent(migratedStart, id)
     const migratedSteering = migrateLegacySteeringEvent(migratedTurn, id)
     const adopted = adoptSessionEvent(migrateLegacyMessageEvent(migratedSteering, id, messageIds))
-    events[index] = adopted
+    records[index] = adopted
     const messageId = eventMessageId(adopted)
     if (messageId !== undefined) messageIds.set(adopted.seq, messageId)
+    eventCount += 1
   }
-  return events
+  if (eventCount !== declaredCount) {
+    throw new Error(`session "${id}" packed event count ${declaredCount} does not match ${eventCount} logical events`)
+  }
+  return { records, eventCount }
+}
+
+/** Iterate one backend result as logical events, expanding rows only on demand. */
+function storedEventValues<TornMarker>(stored: StoredPrefix<TornMarker>): Iterable<SessionEvent> {
+  return stored.log.kind === 'packed' ? storageRecordsValues(stored.log.records) : stored.log.events
 }
 
 /**
@@ -739,7 +877,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
           this.preparations.release(
             reservation,
             reservation.state.owner === undefined
-              && reservation.source.session.events.length === reservation.source.sessionLength,
+              && reservation.source.session.seq === reservation.source.sessionLength,
           )
         },
       })
@@ -770,7 +908,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
         return this.loadLiveSnapshot(attached)
       }
       this.preparations.discard(reservation)
-      return reservation.source.inspection
+      return preparedInspection(reservation.source)
     }
   }
 
@@ -805,9 +943,9 @@ export class PersistenceCoordinator<TornMarker = unknown> {
         )
         const published = this.ctx.sessions.get(id)
         if (published !== undefined) return this.inspectLive(published)
-        if (current) return source.inspection
+        if (current) return preparedInspection(source)
         if (this.preparations.discardReady(id, source) === 'retained') {
-          return source.inspection
+          return preparedInspection(source)
         }
       } catch (error: unknown) {
         signal?.throwIfAborted()
@@ -880,7 +1018,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
     if (stored === undefined) throw new Error(`session "${id}" not found`)
     this.assertStoredId(id, stored.meta)
     this.assertVersion(stored.meta)
-    const events = snapshotStoredEvents(stored.events, id)
+    const events = snapshotStoredEvents(storedEventValues(stored), id)
     this.assertEventsSupported(stored.meta, events)
     return {
       meta: structuredClone(stored.meta),
@@ -893,29 +1031,22 @@ export class PersistenceCoordinator<TornMarker = unknown> {
     const stored = await this.backend.loadStored(id)
     if (stored === undefined) throw new Error(`session "${id}" not found`)
     try {
-      const { meta, events, revision, tornMarker } = stored
+      const { meta, revision, tornMarker } = stored
       this.assertStoredId(id, meta)
       this.assertVersion(meta)
-      const storedEvents = adoptStoredEvents(events, id)
-      this.assertEventsSupported(meta, storedEvents)
+      const { records, eventCount } = adoptStoredRecords(stored, id)
+      this.assertRecordsSupported(meta, records)
 
       // Preserve complete interrupted events and synthesize only missing closers.
-      const closers = interruptedTurnClosers(storedEvents).map(adoptSessionEvent)
-      const balanced = [...storedEvents, ...closers]
-      const session = this.ctx.sessions.prepare(id, {
-        seed: balanced,
-        meta,
-        seedSource: 'persistence',
-      })
-      const inspection: SessionInspection = Object.freeze({
-        meta: session.header,
-        events: Object.freeze(balanced),
-      })
+      const closers = interruptedTurnClosersFromRecords(records).map(adoptSessionEvent)
+      const cursor = eventCount + closers.length
+      const session = await Session.fromRestoreRecordsAsync(id, records, closers, meta)
       return {
-        inspection,
+        meta: session.header,
+        cursor,
         session,
         revision,
-        sessionLength: session.events.length,
+        sessionLength: session.seq,
         tornMarker,
         closers,
       }
@@ -934,25 +1065,25 @@ export class PersistenceCoordinator<TornMarker = unknown> {
   private async commitPrepared(
     source: PreparedSessionSource<TornMarker>,
   ): Promise<{ source: PreparedSessionSource<TornMarker>; state: SessionState } | undefined> {
-    const id = source.inspection.meta.id
-    const cursor = source.inspection.events.length
+    const id = source.meta.id
+    const cursor = source.cursor
     const existing = this.states.get(id)
     if (existing?.owner !== undefined) {
       throw new Error(`session "${id}" already has a live persistence owner`)
     }
     if (!await this.isPreparedSourceCurrent(source)) return undefined
     if (source.tornMarker !== undefined || source.closers.length > 0) {
-      await this.backend.commitRepair(source.inspection.meta, source.tornMarker, source.closers)
+      await this.backend.commitRepair(source.meta, source.tornMarker, source.closers)
       // The repair changed the durable revision. Reload the exact committed
       // graph instead of associating the old in-memory view with a newer revision.
       return undefined
     }
     const state = existing ?? {
-      meta: source.inspection.meta,
+      meta: source.meta,
       cursor,
       materialized: true,
     }
-    state.meta = source.inspection.meta
+    state.meta = source.meta
     state.cursor = cursor
     state.materialized = true
     this.states.set(id, state)
@@ -967,26 +1098,26 @@ export class PersistenceCoordinator<TornMarker = unknown> {
     source: PreparedSessionSource<TornMarker>,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    return await this.backend.readStoredRevision(source.inspection.meta.id, signal) === source.revision
+    return await this.backend.readStoredRevision(source.meta.id, signal) === source.revision
   }
 
   /** Return one durable immutable view of an already-live Session. */
   private async loadLiveSnapshot(session: Session): Promise<SessionInspection> {
-    const events = session.events
+    const log = session.readLog()
     await this.flush(session)
     const state = this.states.get(session.id)
     /* v8 ignore next -- successful flush always publishes this live session's durable state */
     if (state === undefined) throw new Error(`session "${session.id}" lost persistence state during load`)
-    if (events.length === 0) throw new Error(`session "${session.id}" not found`)
-    if (interruptedTurnClosers(events).length > 0) {
+    if (log.length === 0) throw new Error(`session "${session.id}" not found`)
+    if (interruptedTurnClosersFromLog(log).length > 0) {
       throw new Error(`cannot load session "${session.id}" while its live turn is open; use the live Session or wait for the turn to close`)
     }
-    return Object.freeze({ meta: state.meta, events })
+    return sessionInspection(state.meta, log)
   }
 
   /** Borrow one immutable view from an already-live Session. */
   private inspectLive(session: Session): SessionInspection {
-    return Object.freeze({ meta: session.header, events: session.events })
+    return sessionInspection(session.header, session.readLog())
   }
 
   /** Await one retiring lifecycle with caller cancellation. */
@@ -1058,10 +1189,18 @@ export class PersistenceCoordinator<TornMarker = unknown> {
    * this build still reads and rejected the ones it does not, so those keep
    * their specific diagnostics.
    */
-  private assertEventsSupported(meta: SessionHeader, events: readonly SessionEvent[]): void {
+  private assertEventsSupported(meta: SessionHeader, events: Iterable<SessionEvent>): void {
     for (const event of events) {
       if (KNOWN_SESSION_EVENT_TYPES.has(event.type) || event.ignorable === true) continue
       throw this.unsupported(meta, `session "${meta.id}" contains event type "${event.type}" (seq ${event.seq}) unknown to this harness and not marked ignorable; refusing to interpret the log — it was likely written by a newer harness`)
+    }
+  }
+
+  /** Refuse unknown required event records without decoding packed chunk rows. */
+  private assertRecordsSupported(meta: SessionHeader, records: readonly StorageRecord[]): void {
+    for (const record of records) {
+      if (isChunkRow(record)) continue
+      this.assertEventsSupported(meta, [record])
     }
   }
 
@@ -1170,7 +1309,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
       this.live.set(session, restored)
       return restored
     }
-    const seed = session.events.map(e => structuredClone(e))
+    const seed = session.readLog()
     const live: LiveSessionState = {
       init: Promise.resolve(),
       writes: this.createWriteBehind(session, () => live.init),
@@ -1188,11 +1327,12 @@ export class PersistenceCoordinator<TornMarker = unknown> {
   ): LiveSessionState {
     const { source, state } = reservation
     if (source.session !== session || state.owner !== undefined
-      || state.cursor !== source.inspection.events.length
+      || state.cursor !== source.cursor
       || session.firstLiveSeq !== state.cursor) {
       throw new Error(`session "${session.id}" preparation no longer matches its persistence state`)
     }
-    const suffix = session.events.slice(state.cursor).map(event => structuredClone(event))
+    const log = session.readLog()
+    const suffix = state.cursor < log.length ? log.materialize(state.cursor) : []
     this.preparations.attach(reservation)
     state.owner = session
     const live: LiveSessionState = {
@@ -1207,17 +1347,24 @@ export class PersistenceCoordinator<TornMarker = unknown> {
   }
 
   /**
-   * Whether a live session's `seed` reproduces the first `cursor` persisted
+   * Whether a live session's stable seed cut reproduces the first `cursor` persisted
    * events. A `cursor` of 0 (nothing persisted yet) trivially matches. Used when
    * a live session claims ownerless state left by a prior `load()`/`create()`.
    */
-  private async seedMatchesPersisted(id: SessionId, seed: readonly SessionEvent[], cursor: number): Promise<boolean> {
+  private async seedMatchesPersisted(id: SessionId, seed: SessionLogCut, cursor: number): Promise<boolean> {
     if (cursor === 0) return true
     const stored = await this.backend.loadStored(id)
     /* v8 ignore next -- a cursor > 0 means the session was materialized, so it exists */
     if (stored === undefined) return false
     this.assertStoredId(id, stored.meta)
-    return seedCoversPrefix(seed, snapshotStoredEvents(stored.events, id).slice(0, cursor))
+    let index = 0
+    for (const event of snapshotStoredEventValues(storedEventValues(stored), id)) {
+      if (index >= cursor) break
+      const seedEvent = seed.at(index)
+      if (seedEvent === undefined || JSON.stringify(seedEvent) !== JSON.stringify(event)) return false
+      index += 1
+    }
+    return index === cursor
   }
 
   /**
@@ -1233,7 +1380,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
    *   4. Not tracked and NO artifact → a genuinely new session: register meta
    *      (lazy) and persist its seed once.
    */
-  private async onCreated(session: Session, seed: readonly SessionEvent[]): Promise<void> {
+  private async onCreated(session: Session, seed: SessionLogCut): Promise<void> {
     const id = session.header.id
     const tracked = this.states.get(id)
     if (tracked !== undefined) {
@@ -1257,8 +1404,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
         tracked.owner = session
         // Persist the seed SUFFIX beyond the persisted prefix. Constructor seed
         // events never emit session/event, so the buffer never sees them.
-        const suffix = seed.slice(tracked.cursor)
-        if (suffix.length > 0) await this.appendCore(id, suffix)
+        if (tracked.cursor < seed.length) await this.appendCore(id, seed.materialize(tracked.cursor))
         return
       }
       const owner = this.live.get(tracked.owner)
@@ -1289,7 +1435,7 @@ export class PersistenceCoordinator<TornMarker = unknown> {
     const created = this.states.get(id)
     /* v8 ignore next -- create() always sets the state for the id */
     if (created !== undefined) created.owner = session
-    if (seed.length > 0) await this.appendCore(id, seed)
+    if (seed.length > 0) await this.appendCore(id, seed.materialize())
   }
 
   /**
@@ -1298,28 +1444,33 @@ export class PersistenceCoordinator<TornMarker = unknown> {
    * the live Session is still the authority), bind ownership, and persist the
    * live suffix that was ahead of the stored prefix.
    */
-  private async adoptLivePrefix(session: Session, seed: readonly SessionEvent[], stored: StoredPrefix<TornMarker>): Promise<void> {
-    const { meta, events, tornMarker } = stored
+  private async adoptLivePrefix(session: Session, seed: SessionLogCut, stored: StoredPrefix<TornMarker>): Promise<void> {
+    const { meta, tornMarker } = stored
     this.assertStoredId(session.header.id, meta)
     if (meta.cwd !== session.header.cwd) {
       throw new Error(`session "${session.header.id}" is already persisted at a different cwd (persisted: ${String(meta.cwd)}, live: ${String(session.header.cwd)}) (id collision)`)
     }
     this.assertVersion(meta)
-    const storedEvents = snapshotStoredEvents(events, session.header.id)
-    this.assertEventsSupported(meta, storedEvents)
-    if (!seedCoversPrefix(seed, storedEvents)) {
-      throw new Error(`session "${session.header.id}" already has a persisted log on disk that does not match this live session (id collision)`)
+    let storedLength = 0
+    for (const event of snapshotStoredEventValues(storedEventValues(stored), session.header.id)) {
+      this.assertEventsSupported(meta, [event])
+      const seedEvent = seed.at(storedLength)
+      if (seedEvent === undefined || JSON.stringify(seedEvent) !== JSON.stringify(event)) {
+        throw new Error(`session "${session.header.id}" already has a persisted log on disk that does not match this live session (id collision)`)
+      }
+      storedLength += 1
     }
     // Truncate-only repair (no closers): the open turn is NOT closed here.
     if (tornMarker !== undefined) await this.backend.commitRepair(meta, tornMarker, [])
     this.states.set(session.header.id, {
       meta: { ...meta },
-      cursor: storedEvents.length,
+      cursor: storedLength,
       materialized: true,
       owner: session,
     })
-    const suffix = seed.slice(storedEvents.length)
-    if (suffix.length > 0) await this.appendCore(session.header.id, suffix)
+    if (storedLength < seed.length) {
+      await this.appendCore(session.header.id, seed.materialize(storedLength))
+    }
   }
 
   private async flush(session: Session): Promise<void> {

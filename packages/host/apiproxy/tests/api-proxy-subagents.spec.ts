@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Session, sessionLogCutFromEvents } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SubagentError } from '@deepseek-ai/dsh-subagent'
 import { RpcId } from '../src/api/rpc.ts'
@@ -12,6 +14,11 @@ const CHILD = sid('child')
 
 function request<P>(payload: P): RpcRequest<P> {
   return { rpcId: RpcId('subagent-rpc'), payload }
+}
+
+function inspection(meta: SessionHeader, events: readonly SessionEvent[]) {
+  const log = sessionLogCutFromEvents(events)
+  return { meta, log, events: log.materialize() }
 }
 
 function bench(options: {
@@ -66,10 +73,16 @@ function bench(options: {
   const childHeader = {
     version: 0, id: CHILD, createdAt: 1, cwd: '/proj', parentSession: options.historyParent ?? PARENT,
   } satisfies SessionHeader
-  const childEvents = [
-    { type: 'user/message', seq: 0, time: 1, data: { content: [{ type: 'text', text: 'work' }], source: { kind: 'user' } } },
-  ] as unknown as SessionEvent[]
-  const inspect = vi.fn(() => Promise.resolve({ meta: childHeader, events: childEvents }))
+  const childMessage = createUserMessage({
+    content: [{ type: 'text', text: 'work' }],
+    source: { kind: 'user' },
+  })
+  const childEvents: SessionEvent[] = [{
+    type: 'user/message', seq: 0, time: 1, data: childMessage, surfaceOp: 'append',
+  }]
+  const liveSession = Session.create(CHILD, undefined, childHeader)
+  liveSession.append('user/message', childMessage, { surfaceOp: 'append' })
+  const inspect = vi.fn(() => Promise.resolve(inspection(childHeader, childEvents)))
   const liveBlock = { values: {}, asOfSeq: 3 }
   const coldBlock = { values: {}, asOfSeq: 0 }
   const snapshot = vi.fn(() => {
@@ -85,7 +98,7 @@ function bench(options: {
   ctx.provide('subagents', { listChildren, followup, interrupt })
   ctx.provide('sessions', {
     get: (id: SessionId) => options.liveChild === true && id === CHILD
-      ? { id: CHILD, header: childHeader, events: childEvents }
+      ? liveSession
       : undefined,
   })
   ctx.provide('sessionPersistence', {
@@ -97,7 +110,7 @@ function bench(options: {
   // no-op disposer keeps that feed quiet while these tests pin history reads.
   ctx.provide('sessionProjections', {
     snapshot,
-    restore,
+    restoreLog: restore,
     onChanged: () => () => {},
     register: () => () => {},
   })

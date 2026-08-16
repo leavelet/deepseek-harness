@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SessionStore, { Session, SessionId, isJsonValue } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader, SessionLogCut } from '@deepseek-ai/dsh-session'
 import {
   DEFAULT_PREPARED_SESSION_CACHE_SIZE, DEFAULT_WRITE_BATCH_MAX_DELAY_MS, MAX_WRITE_BATCH_DELAY_MS,
   SessionPersistence, SessionPersistenceRevision, PersistenceCoordinator,
-  type PersistenceBackend, type SessionPersistenceSnapshot, type StoredPrefix, type StoredSuffix,
+  type PersistenceBackend, type SessionInspection, type SessionPersistenceSnapshot, type StoredPrefix, type StoredSuffix,
 } from '../src/index.ts'
 import { runPersistenceContract, meta, oneTurnLog } from './contract.ts'
 import { runCoordinatorContract, type CoordinatorFixture } from './coordinator-contract.ts'
@@ -105,13 +105,12 @@ class MemoryPersistence extends SessionPersistence implements PersistenceBackend
     return this.coordinator.prepare(id, signal)
   }
 
-  load(id: SessionId): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
-    return this.coordinator.load(id).then(loaded => ({ meta: loaded.meta, events: [...loaded.events] }))
+  load(id: SessionId): Promise<SessionInspection> {
+    return this.coordinator.load(id)
   }
 
-  inspect(id: SessionId, signal?: AbortSignal): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
+  inspect(id: SessionId, signal?: AbortSignal): Promise<SessionInspection> {
     return this.coordinator.inspect(id, signal)
-      .then(loaded => ({ meta: loaded.meta, events: [...loaded.events] }))
   }
 
   readFrom(id: SessionId, fromSeq: number, signal?: AbortSignal): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
@@ -126,7 +125,7 @@ class MemoryPersistence extends SessionPersistence implements PersistenceBackend
     if (!entry) return undefined
     return {
       meta: structuredClone(entry.meta),
-      events: structuredClone(entry.events),
+      log: { kind: 'events', events: structuredClone(entry.events) },
       revision: memoryRevision(entry),
     }
   }
@@ -200,7 +199,7 @@ class ControlledBackend implements PersistenceBackend<never> {
     if (entry === undefined) return undefined
     return {
       meta: structuredClone(entry.meta),
-      events: structuredClone(entry.events),
+      log: { kind: 'events', events: structuredClone(entry.events) },
       revision: memoryRevision(entry),
     }
   }
@@ -390,6 +389,55 @@ describe('PersistenceCoordinator bounded writes', () => {
       expect(backend.store.get(session.id)?.events.map(event => event.seq)).toEqual([0, 1])
     } finally {
       appendGate.resolve(true)
+      await fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('adopts an HMR prefix without materializing the live seed', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const id = SessionId('bounded-hmr-seed')
+    const session = ctx.sessions.create(id)
+    session.append('turn/start', { turn: 1 })
+    session.append('step/start', { turn: 1, step: 1 })
+    for (let index = 0; index < 300; index += 1) {
+      session.append('assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'text-delta', index: 0, text: 'x' },
+      })
+    }
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const base = session.readLog()
+    const backend = new ControlledBackend()
+    backend.store.set(id, {
+      meta: structuredClone(session.header),
+      events: structuredClone(base.materialize()) as SessionEvent[],
+    })
+    const materialize = vi.fn((from?: number, to?: number) => base.materialize(from, to))
+    const tracked: SessionLogCut = {
+      length: base.length,
+      at: seq => base.at(seq),
+      values: (from, to) => base.values(from, to),
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => base.valuesOf(types, from, to),
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize,
+    }
+    vi.spyOn(session, 'readLog').mockReturnValue(tracked)
+
+    const fiber = await ctx.plugin(Object.assign((inner: Context) => {
+      new PersistenceCoordinator(inner, backend)
+    }, { inject: ['sessions'] }))
+    try {
+      await expect(ctx.sessions.flush(session)).resolves.toBe(true)
+      expect(materialize).not.toHaveBeenCalled()
+      expect(backend.appendAttempts).toBe(0)
+    } finally {
       await fiber.dispose()
       await ctx.fiber.dispose()
     }

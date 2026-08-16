@@ -356,6 +356,105 @@ interface SurfaceFoldResult {
 }
 ```
 
+## Stable log cuts
+
+`Session.readLog()` captures one immutable logical prefix without expanding the complete log. Point reads, bounded forward and reverse iterators, event-type indexes, and chunk-run summaries remain allocation-free at the array level; `materialize()` is the explicit operation for consumers that require a frozen array. A later append creates a new cut and never changes an earlier cut's length or logical events.
+
+```ts type-equiv
+/** One contiguous assistant-chunk interval sharing a turn and step. */
+interface SessionChunkRun {
+  /** Inclusive first logical event sequence. */
+  readonly from: number
+  /** Exclusive logical event sequence. */
+  readonly to: number
+  /** Owning turn carried by every chunk in the interval. */
+  readonly turn: number
+  /** Owning step carried by every chunk in the interval. */
+  readonly step: number
+}
+```
+
+```ts type-equiv
+/**
+ * Immutable view of one captured prefix of a Session log.
+ *
+ * The cut does not grow after later appends. Point reads and iterators do not
+ * allocate an event array; callers that require one request it explicitly with
+ * {@link SessionLogCut.materialize}.
+ */
+interface SessionLogCut {
+  /** Number of events visible through this cut. */
+  readonly length: number
+
+  /**
+   * Read one event by sequence number.
+   * @param seq - non-negative safe integer sequence number.
+   * @returns the event, or `undefined` when `seq` is beyond this cut.
+   */
+  at(seq: number): SessionEvent | undefined
+
+  /**
+   * Iterate a half-open event range in ascending sequence order.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  values(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate a half-open event range in descending sequence order.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns an iterable that reads the selected events without materializing an event array.
+   */
+  reverseValues(from?: number, to?: number): Iterable<SessionEvent>
+
+  /**
+   * Iterate selected event types in ascending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  valuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate selected event types in descending sequence order.
+   * @param types - event types to include; duplicates have no effect.
+   * @param from - inclusive lower sequence number; defaults to zero.
+   * @param to - exclusive upper sequence number; defaults to this cut's length.
+   * @returns matching events without decoding packed events of other types.
+   */
+  reverseValuesOf<T extends SessionEventType>(
+    types: readonly T[],
+    from?: number,
+    to?: number,
+  ): Iterable<SessionEvent<T>>
+
+  /**
+   * Iterate contiguous assistant-chunk intervals without materializing their
+   * payload events. Adjacent chunks with the same turn and step form one run.
+   * Consumers that need chunk payloads must use {@link valuesOf} instead.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns immutable run summaries in ascending sequence order.
+   */
+  chunkRuns(from?: number, to?: number): Iterable<SessionChunkRun>
+
+  /**
+   * Materialize a half-open event range as a frozen array.
+   * @param from - inclusive sequence number; defaults to zero.
+   * @param to - exclusive sequence number; defaults to this cut's length.
+   * @returns a frozen array containing only the selected events.
+   */
+  materialize(from?: number, to?: number): readonly SessionEvent[]
+}
+```
+
 ## `Session` public API
 
 The body-stripped declaration keeps the plain class's detached factory, state accessors, append method, and history projections synchronized with source. Store operations remain in the generated [`ctx.sessions` section](#ctxsessions--sessionstore).
@@ -426,6 +525,44 @@ declare class Session {
    */
   static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader): Session;
   /**
+   * Restore a detached session by taking ownership of validated storage
+   * records. Packed chunk rows remain packed while Session revalidates their
+   * encoding, logical sequence range, and the surrounding event stream.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical events appended after the records, such as
+   * deterministic crash-recovery closers.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static fromRestoreRecords(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Session;
+  /**
+   * Restore parser-owned storage records without monopolizing the host event
+   * loop. The result is identical to {@link fromRestoreRecords}; only the
+   * unpublished construction phase yields between bounded record batches.
+   * @param id - restored session identity.
+   * @param records - fresh storage records whose ownership is transferred.
+   * @param tail - fresh logical recovery events appended after the records.
+   * @param header - fresh detached metadata whose ownership is transferred.
+   * @returns a restored detached session.
+   */
+  static async fromRestoreRecordsAsync(
+    id: SessionId,
+    records: StorageRecord[],
+    tail: readonly SessionEvent[],
+    header: SessionHeader,
+  ): Promise<Session>;
+  /**
+   * Capture the current log end without materializing an event array.
+   * @returns an immutable point/range reader that does not grow after append.
+   */
+  readLog(): SessionLogCut;
+  /**
    * An immutable snapshot of the append-only event log. The snapshot is reused
    * until the next append; a previously returned array does not grow later.
    * Events and their nested data are deep-frozen at acceptance, so neither a
@@ -478,8 +615,9 @@ declare class Session {
    * The {@link EpochHeader} in force after the log's last header event — the
    * header the NEXT request will be compared against — or undefined before
    * the first `request/header` snapshot. The live, incrementally-maintained
-   * form of `foldRequestHeader(session.events)`: each header event is folded
-   * once, when first seen, so a per-step read costs O(new events).
+   * form of folding `session.readLog().valuesOf(['request/header'])`: each
+   * header event is folded once, when first seen, so a per-step read costs
+   * O(new events).
    * @returns the folded header, or undefined when no header event exists yet.
    */
   requestHeader(): EpochHeader | undefined;
@@ -517,6 +655,12 @@ declare class Session {
   deriveEventMessage(event: SessionEvent): Message | null;
 }
 ```
+
+`Session` keeps physical storage private. Eligible consecutive `assistant/chunk` deltas share packed records, while every public read still observes immutable logical `SessionEvent`s with the original contiguous seq and timestamps. A compact per-type span index lets selected-type readers skip unrelated packed rows. `session.events` remains the compatibility face for a complete frozen array and therefore performs explicit full materialization on first access after an append.
+
+Persistence restores parser-owned records through `fromRestoreRecordsAsync()`: packed rows remain packed, accepted parser slots are released as ownership transfers, and the unpublished restore yields between bounded CPU intervals. `fromRestoreRecords()` retains synchronous compatibility for callers that already own their scheduling.
+
+`SessionEventFold<State>` is the shared live-fold helper for plugin state derived from a small event set. It initializes lazily, advances directly from committed `session/event` notifications, replays only a missed selected-type prefix, and moves its watermark only after the reducer returns successfully. Reducers must leave mutable state retryable when they throw.
 
 ## Derived history: `deriveMessages()` and `deriveEventMessage()`
 
@@ -600,7 +744,7 @@ The hook bridges' `hook/invoked` / `hook/result` pairs (from `@deepseek-ai/dsh-h
 
 ## Durability contract
 
-What a persistence backend relies on: the durable log persists every event losslessly, **including** `assistant/chunk` — `seq` must stay contiguous, so chunks cannot be filtered out of the canonical log. A backend may choose its own storage encoding for an event batch as long as `load` returns the exact appended events (the JSONL backend's default packed chunk rows are such an encoding — see [persistence.md](persistence.md)). All `event.data` must be JSON-serializable; `Session.append` enforces this at the source (throwing on non-serializable data), so a bad event never enters the log and `session.events` always equals what a backend can persist. Adding an event type that carries non-serializable data, corrupts core execution nesting, or violates its owner's declared relation is a breaking change to the on-disk format.
+What a persistence backend relies on: the durable log persists every event losslessly, **including** `assistant/chunk` — `seq` must stay contiguous, so chunks cannot be filtered out of the canonical log. A backend may choose its own storage encoding for an event batch as long as logical reads reconstruct the exact appended events (the JSONL backend's default packed chunk rows are such an encoding — see [persistence.md](persistence.md)). All `event.data` must be JSON-serializable; `Session.append` enforces this at the source, so a bad event never enters the log and `session.readLog()` always exposes exactly what a backend can persist. `session.events` is the explicit complete-array materialization of that same logical log. Adding an event type that carries non-serializable data, corrupts core execution nesting, or violates its owner's declared relation is a breaking change to the on-disk format.
 
 The backends that consume this contract are on [persistence.md](persistence.md).
 
@@ -746,7 +890,7 @@ fork(source: SessionForkSource, boundary?: number, childSessionId?: SessionId): 
 
 Types: [CreateSessionOptions](persistence.md) · [PrepareSessionOptions](persistence.md) · [SessionId](core.md)
 
-Source: [`packages/core/session/src/index.ts:792`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:1344`](../../packages/core/session/src/index.ts)
 
 <a id="session-events"></a>
 
@@ -775,7 +919,7 @@ Creation announcement during session publication. A synchronous throw vetoes and
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:54`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:79`](../../packages/core/session/src/index.ts)
 
 <a id="sessiondisposed--emit"></a>
 
@@ -798,7 +942,7 @@ Emitted once when an announced session leaves the store, including publication r
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:64`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:89`](../../packages/core/session/src/index.ts)
 
 <a id="sessionevent--emit"></a>
 
@@ -823,7 +967,7 @@ Post-commit, fire-and-forget append feed. The listener snapshot resolves before 
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:76`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:101`](../../packages/core/session/src/index.ts)
 
 <a id="sessionflush--parallel"></a>
 
@@ -845,5 +989,5 @@ Awaited parallel durability checkpoint: every listener runs and the caller await
 
 Types: [Scoped](scope.md)
 
-Source: [`packages/core/session/src/index.ts:85`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:110`](../../packages/core/session/src/index.ts)
 <!-- END GENERATED cordis-surface -->

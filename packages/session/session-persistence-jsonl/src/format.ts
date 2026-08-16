@@ -9,7 +9,15 @@
  */
 
 import { join } from 'node:path'
-import { decodeStorageRecord, packChunkRuns, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import {
+  adoptStorageRecord,
+  isChunkRow,
+  packChunkRuns,
+  SESSION_FORMAT_VERSION,
+  storageRecordLength,
+  storageRecordStart,
+  storageRecordsValues,
+} from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId, StorageRecord } from '@deepseek-ai/dsh-session'
 import { SessionFormatUnsupportedError, sessionFormatVersionRefusal } from '@deepseek-ai/dsh-session-persistence'
 
@@ -212,8 +220,9 @@ export function logPath(
  * `packChunks` on, delta-chunk runs pack into `text-chunks` /
  * `reasoning-chunks` / `tool-call-chunks` storage rows; off writes one event
  * per line, byte-identical to the pre-packing layout. Reading is layout-blind
- * either way ({@link scanLog} always decodes rows), so the switch changes only
- * newly written bytes.
+ * either way: {@link scanLog} validates both forms and exposes the same logical
+ * event stream while retaining eligible rows for packed Session restoration.
+ * The switch therefore changes only newly written bytes.
  * @param events - the batch to serialize, in log order.
  * @param packChunks - whether to pack delta runs into storage rows.
  * @returns the batch's JSONL text; the writer adds the final newline.
@@ -223,10 +232,18 @@ export function eventLines(events: readonly SessionEvent[], packChunks: boolean)
   return records.map(record => JSON.stringify(record)).join('\n')
 }
 
-interface SessionLogScan {
-  meta: SessionHeader
-  events: SessionEvent[]
-  committedBytes: number
+class SessionLogScan {
+  constructor(
+    readonly meta: SessionHeader,
+    readonly records: StorageRecord[],
+    readonly eventCount: number,
+    readonly committedBytes: number,
+  ) {}
+
+  /** Explicit compatibility view; durable restore paths consume {@link records}. */
+  get events(): SessionEvent[] {
+    return [...storageRecordsValues(this.records)]
+  }
 }
 
 /** Parse one complete header record supplied independently from event rows. */
@@ -271,7 +288,8 @@ function parseHeaderRecord(record: Buffer): SessionHeader {
  */
 export class SessionLogScanner {
   private readonly meta: SessionHeader
-  private readonly events: SessionEvent[] = []
+  private readonly records: StorageRecord[] = []
+  private eventCount = 0
   private fragments: Buffer[] = []
   private fragmentBytes = 0
   private inputBytes: number
@@ -324,13 +342,14 @@ export class SessionLogScanner {
 
   /**
    * Snapshot progress before appending a recoverable torn-frame prefix.
-   * @returns byte, committed-prefix, and expanded-event cursors.
+   * @returns byte, committed-prefix, storage-record, and logical-event cursors.
    */
-  checkpoint(): { inputBytes: number; committedBytes: number; eventCount: number } {
+  checkpoint(): { inputBytes: number; committedBytes: number; recordCount: number; eventCount: number } {
     return {
       inputBytes: this.inputBytes,
       committedBytes: this.committedBytes,
-      eventCount: this.events.length,
+      recordCount: this.records.length,
+      eventCount: this.eventCount,
     }
   }
 
@@ -340,39 +359,39 @@ export class SessionLogScanner {
    */
   finish(): SessionLogScan {
     this.finished = true
-    return { meta: this.meta, events: this.events, committedBytes: this.committedBytes }
+    return new SessionLogScan(this.meta, this.records, this.eventCount, this.committedBytes)
   }
 
   /** Decode one complete event row and update the contiguous prefix. */
   private consumeEventLine(line: Buffer, endByte: number): void {
     this.eventLine += 1
-    let decoded: SessionEvent[]
+    let record: StorageRecord
     try {
-      decoded = decodeStorageRecord(JSON.parse(line.toString('utf8')))
+      record = adoptStorageRecord(JSON.parse(line.toString('utf8')))
     } catch {
       this.issue ??= new Error(`corrupt session log: unparsable committed event at line ${this.eventLine}`)
       return
     }
 
+    const closesTurn = !isChunkRow(record) && record.type === 'turn/end'
     if (this.issue !== undefined) {
-      if (decoded.some(event => event.type === 'turn/end')) throw this.issue
+      if (closesTurn) throw this.issue
       return
     }
 
-    const rowStart = this.events.length
-    for (const event of decoded) {
-      if (event.seq !== this.events.length) {
-        const expected = this.events.length
-        this.events.length = rowStart
-        this.issue = new Error(
-          `corrupt session log: seq gap in committed region at line ${this.eventLine} `
-          + `(expected ${expected}, got ${event.seq})`,
-        )
-        if (decoded.some(candidate => candidate.type === 'turn/end')) throw this.issue
-        return
-      }
-      this.events.push(event)
+    const start = isChunkRow(record)
+      ? storageRecordStart(record)
+      : (record as { seq?: unknown } | null)?.seq
+    if (start !== this.eventCount) {
+      this.issue = new Error(
+        `corrupt session log: seq gap in committed region at line ${this.eventLine} `
+        + `(expected ${this.eventCount}, got ${String(start)})`,
+      )
+      if (closesTurn) throw this.issue
+      return
     }
+    this.records.push(record)
+    this.eventCount += storageRecordLength(record)
     this.committedBytes = endByte
   }
 }

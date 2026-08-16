@@ -39,6 +39,7 @@ const marksUnit = (stateVersion = 1): ProjectionDefinition<'cache-test/marks', M
   key: 'cache-test/marks',
   schema: z.object({ marks: z.array(z.string()) }),
   init: () => null,
+  eventTypes: ['cache-test/mark'],
   apply: (state, event) => (event.type === 'cache-test/mark' ? (event).data : state),
   view: state => state ?? { marks: [] },
   stateVersion,
@@ -178,6 +179,7 @@ describe('SessionProjectionCache write policy', () => {
       key: 'cache-test/marks2' as never,
       schema: { parse: (value: unknown) => value } as never,
       init: () => new Map<string, string>(),
+      eventTypes: [],
       apply: (state: unknown) => state,
       view: () => null as never,
       stateVersion: 1,
@@ -243,6 +245,70 @@ describe('SessionProjectionCache cold read', () => {
       global: null,
     })
   }
+
+  it('hydrates a published restored Session from its cached row before later live reads', async () => {
+    const pool = new MemoryMediaPool()
+    seedRow(pool, 'live-restore', { ver: 1, seq: 1, val: { marks: ['a'] } })
+    const { ctx } = await harness({ pool })
+    const id = SessionId('live-restore')
+    const seed: SessionEvent[] = [
+      { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } },
+      { type: 'cache-test/mark', seq: 1, time: 1, data: { marks: ['a'] } },
+      { type: 'cache-test/mark', seq: 2, time: 2, data: { marks: ['a', 'b'] } },
+      { type: 'turn/end', seq: 3, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = ctx.sessions.prepare(id, { seed, meta: { createdAt: 0 } })
+    const base = session.readLog()
+    const valuesOf = vi.fn()
+    vi.spyOn(session, 'readLog').mockReturnValue({
+      length: base.length,
+      at: seq => base.at(seq),
+      values: (from, to) => base.values(from, to),
+      reverseValues: (from, to) => base.reverseValues(from, to),
+      valuesOf: (types, from, to) => {
+        valuesOf(types, from, to)
+        return base.valuesOf(types, from, to)
+      },
+      reverseValuesOf: (types, from, to) => base.reverseValuesOf(types, from, to),
+      chunkRuns: (from, to) => base.chunkRuns(from, to),
+      materialize: (from, to) => base.materialize(from, to),
+    })
+    const detach = ctx.sessions.enter(session)
+    try {
+      ctx.sessions.announce(session)
+      expect(valuesOf).toHaveBeenCalledExactlyOnceWith(['cache-test/mark'], 2, 5)
+      valuesOf.mockClear()
+      expect(ctx.sessionProjections.snapshot(session).values['cache-test/marks'])
+        .toEqual({ marks: ['a', 'b'] })
+      expect(valuesOf).not.toHaveBeenCalled()
+    } finally {
+      detach()
+    }
+  })
+
+  it('restores an exact detached log cut from cache rows and writes the advanced cut back', async () => {
+    const pool = new MemoryMediaPool()
+    seedRow(pool, 'detached-log', { ver: 1, seq: 1, val: { marks: ['a'] } })
+    const { ctx, cache } = await harness({ pool })
+    const id = SessionId('detached-log')
+    const session = ctx.sessions.prepare(id, {
+      seed: [
+        { type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } },
+        { type: 'cache-test/mark', seq: 1, time: 1, data: { marks: ['a'] } },
+        { type: 'cache-test/mark', seq: 2, time: 2, data: { marks: ['a', 'b'] } },
+        { type: 'turn/end', seq: 3, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+      ],
+      meta: { createdAt: 0 },
+    })
+
+    expect(cache.snapshotLog(session.header, session.readLog())).toEqual({
+      asOfSeq: 4,
+      values: { 'cache-test/marks': { marks: ['a', 'b'] } },
+    })
+    await settle()
+    expect(storedRows(pool, id)?.['cache-test/marks'])
+      .toEqual({ ver: 1, seq: 4, val: { marks: ['a', 'b'] } })
+  })
 
   it('serves a cold session from the cache row plus a bounded tail read, and writes the refresh back', async () => {
     const pool = new MemoryMediaPool()

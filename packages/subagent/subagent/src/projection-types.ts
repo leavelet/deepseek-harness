@@ -12,7 +12,7 @@ export interface SubagentTimingProjection {
   active?: {
     /** Start of the open turn. */
     since: number
-    /** Latest event time folded into this projection cut. */
+    /** Latest timing-boundary event folded into this projection cut. */
     through: number
   }
 }

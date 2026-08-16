@@ -44,6 +44,14 @@ ProjectionDefinition<'contextBreakdown', ContextBreakdownState> = {
   key: 'contextBreakdown',
   schema: breakdownSchema,
   init: () => ({ systemTokens: 0, toolsTokens: 0, messageTokens: 0 }),
+  eventTypes: [
+    'request/header',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+    'compaction/summary',
+    'compaction/prune',
+  ],
   apply: (state, event) => {
     const fold = foldSurfaceProjection(state.claim, event)
     let systemTokens = state.systemTokens

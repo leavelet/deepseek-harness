@@ -135,8 +135,9 @@ export class ToolResultPruner extends Service {
    */
   pruneSession(session: Session): PruneResult {
     const candidates: SnapshotCandidate[] = []
+    const log = session.readLog()
     for (const seq of [...session.surface.nodes]) {
-      const event = session.events[seq]
+      const event = log.at(seq)
       /* v8 ignore next -- surface seqs are validated contiguous log references. */
       if (event?.type === 'tool/result') candidates.push({ seq, event })
     }

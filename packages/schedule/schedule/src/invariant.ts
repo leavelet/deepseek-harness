@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-invariants'
-import { foldScheduleEvents, ScheduleLogError } from './domain.ts'
+import { foldScheduleSession, ScheduleLogError, validateScheduleCandidate } from './domain.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-schedule'
 
@@ -15,10 +15,10 @@ export const name = 'tool-schedule-invariant'
 /** Service required before reserving this package's invariant ownership. */
 export const inject = ['invariants']
 
-/** Validate a complete exact-session stream under its fork suffix policy. */
-function validate(events: readonly SessionEvent[], seedLength: number, fail: InvariantFailure): void {
+/** Validate the current exact-session stream under its fork suffix policy. */
+function validate(session: Session, fail: InvariantFailure): void {
   try {
-    foldScheduleEvents(events, seedLength)
+    foldScheduleSession(session)
   } catch (error: unknown) {
     /* v8 ignore next -- foldScheduleEvents normalizes every rejected stream to ScheduleLogError. */
     if (!(error instanceof ScheduleLogError)) throw error
@@ -30,16 +30,22 @@ function validate(events: readonly SessionEvent[], seedLength: number, fail: Inv
 /** Install replay and pre-append validation for the owned event stream. */
 const install: InvariantInstaller = Object.assign((ctx: Context, fail: InvariantFailure) => {
   for (const session of ctx.sessions.list()) {
-    validate(session.events, session.header.seedLength ?? 0, fail)
+    validate(session, fail)
   }
   ctx.on('session/created', (session) => {
-    validate(session.events, session.header.seedLength ?? 0, fail)
+    validate(session, fail)
   }, { global: true })
   ctx.on('internal/dispatch', (_mode, eventName, args) => {
     if (eventName !== 'session/event') return
     const [session, event] = args as [Session, SessionEvent]
     if (event.type !== 'schedule/change') return
-    validate([...session.events, event], session.header.seedLength ?? 0, fail)
+    try {
+      validateScheduleCandidate(session, event)
+    } catch (error: unknown) {
+      /* v8 ignore next -- candidate validation normalizes rejected transitions. */
+      if (!(error instanceof ScheduleLogError)) throw error
+      fail(error.message)
+    }
   }, { global: true })
 }, { inject: ['sessions'] })
 /* jscpd:ignore-end */

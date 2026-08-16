@@ -36,11 +36,13 @@ The store pairs announced creation with disposal, publishes post-commit append n
 
 Plain class (not a Cordis Service). Create live sessions through `ctx.sessions.create()` and detached replay or inspection sessions through `Session.create()`; the detached factory does not publish lifecycle events or bind the session to a fiber.
 
+- `Session.fromRestoreRecords()` takes ownership of validated storage records and preserves packed chunk rows while rebuilding the logical log. `Session.fromRestoreRecordsAsync()` produces the same detached Session but yields between bounded restore batches so a cold load does not monopolize the host event loop.
 - `session.append(type, data, opts?)` snapshots and freezes durable data and surface metadata, validates marker shape, cited source-event seqs, complete replacement coverage, and content-only single-result `tool/result` rewrites, commits synchronously, then notifies observers with independent failure containment. Reentrant attached-session appends reject, and runtime checks cover widened unions and loaded logs.
 - `session.deriveMessages()` incrementally projects each new surface entry once and returns a fresh array over the complete identified, frozen messages stored by those entries. Assistant messages preserve the provider and model that produced them plus adapter-private replay state in their model source. A surface rewrite rebuilds the projection; there is no raw-log fallback.
 - `session.deriveEventMessage(event)` is the canonical per-event projection used by reconstruction and request checks.
 - `session.surface` exposes the readonly `SessionSurface` view owned by the session's single incremental surface manager; `replaceGeneration` changes on every committed rewrite.
-- `session.events` is a cached frozen snapshot invalidated by append; accepted events remain deeply frozen.
+- `session.readLog()` captures an immutable logical prefix without allocating a complete event array. It provides checked point/range/reverse reads, selected-type iterators backed by a compact type index, chunk-run summaries, and explicit bounded `materialize()`.
+- `session.events` is the compatibility face for consumers that truly need the complete frozen array. It materializes lazily, caches that expansion until append, and never changes a previously returned snapshot.
 - `session.seq`, `session.id` — current sequence and readonly typed identity.
 - `session.header: SessionHeader` — detached, deep-frozen creation metadata (`version`, `id`, `createdAt`, optional `cwd`/`parentSession`/`seedLength`/`delegationDepth`). Construction validates the durable record and requires its id to match `session.id`.
 
@@ -52,7 +54,11 @@ Session-event import separates ownership from message validation. `snapshotSessi
 
 ### Chunk-row storage codec (`chunk-rows.ts`)
 
-The shared [storage codec](src/chunk-rows.ts) losslessly converts event sequences to compact rows and back. It preserves unrecognized events verbatim and rejects malformed encoded rows; persistence backends decide whether to enable packed writes.
+The shared [storage codec](src/chunk-rows.ts) losslessly converts event sequences to compact rows and back. It preserves unrecognized events verbatim and rejects malformed encoded rows; persistence backends decide whether to enable packed writes. Session also uses the same row vocabulary privately: consecutive eligible chunk deltas stay packed after restore and may pack during live append, while every public read preserves the original logical event boundaries, seq values, timestamps, and deep immutability.
+
+### Incremental event folds
+
+`SessionEventFold<State>` centralizes lazy per-session state derived from a declared event-type set. An initialized fold consumes the delivered `session/event` directly, replays only a missed selected-type prefix, ignores notifications already consumed by an earlier read, and advances its watermark only after the reducer succeeds. Reducers that mutate state must remain retryable after an exception.
 
 ### Surface types
 
@@ -88,7 +94,7 @@ Every `SessionEvent` carries three optional top-level fields (structural metadat
 
 ### Extension points
 
-- Persistence plugins: subscribe to `session/event` (write-behind) and drain on `session/flush` (awaited) and fiber dispose. A durable backend reads the log and reloads it into a live session; the metadata contract (`SessionHeader`, `session.header`) is what such a backend stores beside the log.
+- Persistence plugins: subscribe to `session/event` (write-behind) and drain on `session/flush` (awaited) and fiber dispose. A durable backend transfers validated storage records through `Session.fromRestoreRecordsAsync()` so packed rows remain compact and long restore CPU work yields; the metadata contract (`SessionHeader`, `session.header`) is what such a backend stores beside the log.
 - Replay/fork: `create(id, { seed })` validates and freezes a contiguous current-format log and rebuilds its surface; request headers require provider/model, and assistant messages require provider/model provenance. Persistence owns read compatibility before constructing this current-format seed. `fork(source, boundary?, childSessionId?)` selects a completed-turn prefix and records lineage.
 - Compaction: `dsh-compaction-basic` appends a `user/message` replacement for summary checkpoints, while `dsh-compaction-tool-result-pruner` appends a content-only `tool/result` replacement. Tool-pairing boundary policy and its cache belong to the [`dsh-compaction` seam](../../compaction/compaction/README.md), while this package owns ordered surface membership, replacement validation, and `replaceGeneration`.
 

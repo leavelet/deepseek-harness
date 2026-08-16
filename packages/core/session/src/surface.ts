@@ -147,6 +147,12 @@ interface SurfaceFoldState {
   replaceGeneration: number
 }
 
+/** Random-access logical event window consumed by the incremental surface fold. */
+interface SurfaceEventLog {
+  readonly length: number
+  at(index: number): SessionEvent | undefined
+}
+
 /** A validated replacement transition that has not mutated fold state yet. */
 interface SurfaceReplacePlan extends SurfaceFoldReplacement {
   kind: 'replace'
@@ -287,7 +293,7 @@ function isDeepEqualJson(a: unknown, b: unknown): boolean {
 function assertToolResultRewrite(
   event: SessionEvent,
   shadowedSeqs: readonly number[],
-  events: readonly SessionEvent[],
+  events: SurfaceEventLog,
   baseSeq: number,
 ): void {
   if (event.type !== 'tool/result') return
@@ -295,7 +301,7 @@ function assertToolResultRewrite(
     throw new Error('tool/result surface replacement must rewrite exactly one current node')
   }
   for (const originalSeq of shadowedSeqs) {
-    const original = events[originalSeq - baseSeq]
+    const original = events.at(originalSeq - baseSeq)
     if (original?.type !== 'tool/result') {
       throw new Error('tool/result surface replacement must target a current tool/result')
     }
@@ -322,7 +328,7 @@ function planSurfaceEvent(
   state: SurfaceFoldState,
   event: SessionEvent,
   expectedSeq: number,
-  events: readonly SessionEvent[],
+  events: SurfaceEventLog,
   baseSeq: number,
 ): SurfacePlan | undefined {
   if (event.seq !== expectedSeq) {
@@ -351,7 +357,7 @@ function applySurfaceEvent(
   state: SurfaceFoldState,
   event: SessionEvent,
   expectedSeq: number,
-  events: readonly SessionEvent[],
+  events: SurfaceEventLog,
   baseSeq: number,
 ): SurfaceFoldReplacement | undefined {
   const plan = planSurfaceEvent(state, event, expectedSeq, events, baseSeq)
@@ -408,7 +414,7 @@ export class SurfaceManager implements SessionSurface {
    * @param baseSeq - Absolute sequence of the window's first event.
    */
   constructor(
-    private log: readonly SessionEvent[],
+    private log: SurfaceEventLog,
     private readonly baseSeq = 0,
   ) {
     this._lastProcessedSeq = baseSeq - 1
@@ -428,6 +434,48 @@ export class SurfaceManager implements SessionSurface {
     }
   }
 
+  /**
+   * Commit the candidate most recently accepted by {@link validateNext} after
+   * its exact event has entered the backing log. Session calls this at the
+   * append commit point so packed storage never needs to decode that event
+   * merely to advance the surface fold.
+   * @param event - the exact accepted candidate now at the log tail.
+   */
+  commitNext(event: SessionEvent): void {
+    const pending = this._pendingPlan
+    if (pending?.event === event
+      && pending.expectedSeq === event.seq
+      && this.baseSeq + this.log.length === event.seq + 1) {
+      applySurfacePlan(this._state, pending.plan)
+      this._lastProcessedSeq = event.seq
+      this._pendingPlan = undefined
+      return
+    }
+    this._processDelta()
+  }
+
+  /**
+   * Advance across a just-adopted contiguous range whose record encoding proves
+   * that every logical member has one non-surface event type. This avoids
+   * decoding packed stream deltas merely to establish that they do not alter
+   * the model-visible surface.
+   * @param type - shared logical event type represented by the range.
+   * @param from - inclusive absolute sequence.
+   * @param to - exclusive absolute sequence after adoption into the log.
+   */
+  commitNonSurfaceRange(type: string, from: number, to: number): void {
+    if (isSurfaceEligibleType(type)) {
+      throw new Error(`cannot skip surface-eligible event type "${type}"`)
+    }
+    if (this._pendingPlan !== undefined
+      || from !== this._lastProcessedSeq + 1
+      || to < from
+      || this.baseSeq + this.log.length !== to) {
+      throw new Error(`non-surface range [${from}, ${to}) does not match the next committed log range`)
+    }
+    this._lastProcessedSeq = to - 1
+  }
+
   /** Monotonic count of folded positional replacements. */
   get replaceGeneration(): number {
     if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
@@ -445,8 +493,9 @@ export class SurfaceManager implements SessionSurface {
     const tailSeq = this.baseSeq + this.log.length - 1
     for (let seq = this._lastProcessedSeq + 1; seq <= tailSeq; seq++) {
       const index = seq - this.baseSeq
-      // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by the loop condition
-      const event = this.log[index]!
+      const event = this.log.at(index)
+      /* v8 ignore next -- the loop bounds are derived from this same logical window. */
+      if (event === undefined) throw new Error(`surface log is missing event at seq ${seq}`)
       const pending = this._pendingPlan
       if (pending?.event === event && pending.expectedSeq === seq) {
         applySurfacePlan(this._state, pending.plan)

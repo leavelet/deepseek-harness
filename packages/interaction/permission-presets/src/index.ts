@@ -13,14 +13,15 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SandboxMode } from '@deepseek-ai/dsh-sandbox'
-import { SANDBOX_MODES, effectiveSandboxMode, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import { SANDBOX_MODES, setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 // Side-effect type import: declaration-merges `ctx.shell` (the capability fact
 // `sandboxMode` this service reads), without a value dependency on the seam.
 import type {} from '@deepseek-ai/dsh-shell'
 import type { ApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
-import { APPROVAL_POLICIES, effectiveApprovalPolicy, setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
+import { APPROVAL_POLICIES, setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
 // Type-only: resolves ctx.sessionProjections / ctx.commands for the optional children.
 import type {} from '@deepseek-ai/dsh-session-projection'
@@ -103,6 +104,12 @@ export interface KnobState {
 /** State for the empty log: every knob at its composition default. */
 const EMPTY_KNOBS: KnobState = { preset: null, sandbox: null, approval: null }
 
+/** Incremental live knob fold plus the durable seed marker. */
+interface LivePermissionState {
+  knobs: KnobState
+  seeded: boolean
+}
+
 /**
  * One-event knob transition (the projection unit's `apply`). Uninterested
  * events return the same reference — the registry's change gate.
@@ -181,6 +188,14 @@ export class PermissionPresetService extends Service {
 
   private readonly presets: Record<string, PresetSpec>
   private defaultSettings: () => PermissionSettings
+  private readonly fold = new SessionEventFold<LivePermissionState>(
+    () => ({ knobs: { ...EMPTY_KNOBS }, seeded: false }),
+    (state, event) => {
+      state.knobs = applyKnobEvent(state.knobs, event)
+      if (event.type === 'session/end-seed') state.seeded = true
+    },
+    ['permission/preset', 'sandbox/mode', 'approval/policy', 'session/end-seed'],
+  )
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'permissionPresets')
@@ -217,6 +232,10 @@ export class PermissionPresetService extends Service {
       onChange: () => {},
     })
 
+    ctx.on('session/event', (session, event) => {
+      this.fold.advance(session, event)
+    })
+
     ctx.on('session/created', (session) => {
       this.pinInitialPermission(session)
     })
@@ -245,6 +264,7 @@ export class PermissionPresetService extends Service {
         key: 'permissions',
         schema: selectSchema,
         init: () => EMPTY_KNOBS,
+        eventTypes: ['permission/preset', 'sandbox/mode', 'approval/policy'],
         apply: applyKnobEvent,
         view: state => this.selectFor(state),
         stateVersion: 1,
@@ -265,7 +285,7 @@ export class PermissionPresetService extends Service {
         handler: ({ agent, rawInput }) => {
           const name = rawInput.trim()
           if (name === '') {
-            return { kind: 'success', text: `current preset ${this.current(agent.session.events)} (available: ${this.names.join(', ')})` }
+            return { kind: 'success', text: `current preset ${this.currentSession(agent.session)} (available: ${this.names.join(', ')})` }
           }
           if (!this.names.includes(name)) {
             return { kind: 'error', text: `unknown preset "${name}" (available: ${this.names.join(', ')})` }
@@ -303,6 +323,11 @@ export class PermissionPresetService extends Service {
    */
   current(events: readonly SessionEvent[]): string {
     return this.derive(foldKnobs(events))
+  }
+
+  /** Resolve one live Session without materializing its complete log. */
+  private currentSession(session: Session): string {
+    return this.derive(this.fold.read(session).knobs)
   }
 
   /** Resolve the preset for one folded knob state (the shared mathematics of `current` and the projection unit). */
@@ -379,14 +404,14 @@ export class PermissionPresetService extends Service {
   /** Apply one preset with the caller-selected live or initialization policy writer. */
   private apply(session: Session, name: string, setApproval: (policy: ApprovalPolicy) => void): void {
     const spec = this.resolve(name)
-    if (this.current(session.events) !== name) {
+    const state = this.fold.read(session)
+    if (this.derive(state.knobs) !== name) {
       session.append('permission/preset', { preset: name })
     }
-    const events = session.events
-    if (spec.sandbox !== (effectiveSandboxMode(events) ?? this.ctx.shell.sandboxMode)) {
+    if (spec.sandbox !== (state.knobs.sandbox ?? this.ctx.shell.sandboxMode)) {
       setSandboxMode(session, spec.sandbox)
     }
-    if (spec.approval !== (effectiveApprovalPolicy(events) ?? this.ctx.approval.config.policy ?? 'ask')) {
+    if (spec.approval !== (state.knobs.approval ?? this.ctx.approval.config.policy ?? 'ask')) {
       setApproval(spec.approval)
     }
   }
@@ -398,11 +423,11 @@ export class PermissionPresetService extends Service {
    * the missing durable facts.
    */
   private pinInitialPermission(session: Session): void {
-    const events = session.events
-    const selected = effectivePermissionPreset(events)
-    const sandbox = effectiveSandboxMode(events)
-    const approval = effectiveApprovalPolicy(events)
-    const seeded = events.some(event => event.type === 'session/end-seed')
+    const live = this.fold.read(session)
+    const selected = live.knobs.preset ?? undefined
+    const sandbox = live.knobs.sandbox ?? undefined
+    const approval = live.knobs.approval ?? undefined
+    const seeded = live.seeded
     if (selected === undefined && sandbox === undefined && approval === undefined && !seeded) {
       const name = this.defaultPreset
       const spec = this.resolve(name)

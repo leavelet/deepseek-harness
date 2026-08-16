@@ -4,7 +4,8 @@ import AgentRegistry, { Inbox } from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentCancelCause, InboxTarget } from '@deepseek-ai/dsh-agent'
 import { CallId } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
@@ -87,6 +88,18 @@ function value(result: ToolExecutionResult): unknown {
   if (block?.type !== 'text') throw new Error('expected deterministic text content')
   expect(JSON.parse(block.text)).toEqual(result.value)
   return result.value
+}
+
+/** Make one attached Session read a same-length hostile persistence result. */
+function replaceSessionLog(test: ToolHarness, events: readonly SessionEvent[]): void {
+  const hostileLog = Session.create(test.agent.id, events).readLog()
+  test.agent.session.append('turn/start', { turn: 1 })
+  test.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  expect(test.agent.session.seq).toBe(hostileLog.length)
+  Object.defineProperty(test.agent.session, 'readLog', {
+    configurable: true,
+    value: () => hostileLog,
+  })
 }
 
 beforeEach(() => {
@@ -350,15 +363,12 @@ describe('Schedule tool protocol', () => {
 describe('Schedule persistence failure boundaries', () => {
   it('does not fold an unconfirmed corrupt live suffix before preflight succeeds', async () => {
     const test = await harness()
-    Object.defineProperty(test.agent.session, 'events', {
-      configurable: true,
-      value: [{
-        type: 'schedule/change',
-        seq: 0,
-        time: Date.now(),
-        data: { version: 2, operation: 'create', schedule: {} },
-      }],
-    })
+    replaceSessionLog(test, [{
+      type: 'schedule/change',
+      seq: 0,
+      time: Date.now(),
+      data: { version: 2, operation: 'create', schedule: {} },
+    } as SessionEvent])
     test.flushes.outcomes.push('reject', 'resolve')
     expect(value(await execute(test, 'schedule_list', {}))).toMatchObject({
       code: 'persistence_uncertain', operation: 'list',
@@ -508,22 +518,21 @@ describe('Schedule persistence failure boundaries', () => {
 
   it('maps corrupt and unreadable folds for create, list, and delete', async () => {
     const corrupt = await harness()
-    Object.defineProperty(corrupt.agent.session, 'events', {
-      configurable: true,
-      value: [{
-        type: 'schedule/change', seq: 0, time: Date.now(),
-        data: { version: 9, operation: 'delete', id: 'schedule-1' },
-      }],
-    })
+    replaceSessionLog(corrupt, [{
+      type: 'schedule/change', seq: 0, time: Date.now(),
+      data: { version: 9, operation: 'delete', id: 'schedule-1' },
+    } as SessionEvent])
     expect(value(await execute(corrupt, 'schedule_create', { prompt: 'x', after_seconds: 1 })))
       .toMatchObject({ code: 'corrupt_schedule_log' })
     expect(value(await execute(corrupt, 'schedule_delete', { id: 'schedule-1' })))
       .toMatchObject({ code: 'corrupt_schedule_log' })
 
     const unreadable = await harness()
-    Object.defineProperty(unreadable.agent.session, 'events', {
+    unreadable.agent.session.append('turn/start', { turn: 1 })
+    unreadable.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    Object.defineProperty(unreadable.agent.session, 'readLog', {
       configurable: true,
-      get() { throw 'unreadable log' },
+      value() { throw 'unreadable log' },
     })
     expect(value(await execute(unreadable, 'schedule_list', {})))
       .toEqual({ code: 'internal_error', message: 'The schedule operation failed.' })

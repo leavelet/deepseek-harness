@@ -390,6 +390,24 @@ describe('paging', () => {
     expect(snapshot.nodes.map(n => n.seq)).toEqual([1, 3, 7, 9])
   })
 
+  it('pages from the first durable seq represented by a compact history entry', async () => {
+    const older = plainTurn(0, 0, '旧问', '旧答')
+    const { api, session } = makeSession()
+    api.onHistory = payload => payload.beforeSeq === undefined
+      ? Promise.resolve(ok({
+        events: [{ firstSeq: 6, event: ev.assistant(9, 1, '压缩回复') }] as never[],
+        hasMore: true,
+      }))
+      : histResponse(older, false)
+    await session.open()
+    await session.loadOlder()
+    expect(api.callsOf('session.history')).toMatchObject([
+      { sessionId: SID },
+      { sessionId: SID, beforeSeq: 6 },
+    ])
+    expect(session.getSnapshot().nodes.map(node => node.seq)).toEqual([1, 3, 9])
+  })
+
   it('installs a page without interpreting business replacement metadata', async () => {
     const { api, session } = makeSession()
     api.onHistory = () => histResponse([

@@ -2,8 +2,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
-import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-session-persistence'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionInspection } from '@deepseek-ai/dsh-session-persistence'
 import { TypertLookupFailure } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
 
@@ -28,14 +28,12 @@ export interface ApiRemoteAgentOptions {
    * installs may depend on what that session recorded: an agent preset fixes
    * the tools its history was produced under, so rebuilding it under another
    * composition would replay tool calls the agent can no longer make. The
-   * events come along because a session's own record of such a choice may be
-   * an event rather than a header field.
-   * @param session - the resumed session's persisted header and event log.
+   * log comes along because a session's own record of such a choice may be an
+   * event rather than a header field.
+   * @param session - the resumed session's persisted header and stable log cut.
    * @returns the Agent-scope setup to run before publication.
    */
-  readonly setup?: (
-    session: { meta: SessionHeader; events: readonly SessionEvent[] },
-  ) => AgentSetup | Promise<AgentSetup>
+  readonly setup?: (session: SessionInspection) => AgentSetup | Promise<AgentSetup>
 }
 
 /** Cold identity absent from the durable session store. */
@@ -88,13 +86,13 @@ export function apiRemoteSubagentOwnershipError(sessionId: SessionId): ApiRemote
  * Inspect one cold served session without repairing, resuming, or publishing it.
  * @param ctx - Host Context carrying the optional persistence provider.
  * @param sessionId - durable identity to inspect.
- * @returns detached metadata and events for a servable session.
+ * @returns the immutable persistence inspection for a servable session.
  * @throws {@link ApiRemoteSessionNotFound} when the identity has no project-backed session.
  */
 export async function inspectApiRemoteSession(
   ctx: Context,
   sessionId: SessionId,
-): Promise<{ meta: SessionHeader; events: SessionEvent[] }> {
+): Promise<SessionInspection> {
   const persistence = ctx.get('sessionPersistence')
   if (persistence === undefined) {
     throw new Error('session persistence is not configured (load a dsh-session-persistence backend)')
@@ -107,7 +105,7 @@ export async function inspectApiRemoteSession(
   if (inspected.meta.cwd === undefined) {
     throw new ApiRemoteSessionNotFound(`session "${sessionId}" not found`)
   }
-  return { meta: inspected.meta, events: [...inspected.events] }
+  return inspected
 }
 
 /**

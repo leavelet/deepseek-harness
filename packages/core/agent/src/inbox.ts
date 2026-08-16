@@ -29,8 +29,7 @@ export class Inbox {
     private readonly session: Session,
     private readonly notifications: InboxNotifications,
   ) {
-    for (const event of session.events.slice(session.header.seedLength ?? 0)) {
-      if (event.type !== 'agent/inbox/spliced') continue
+    for (const event of session.readLog().valuesOf(['agent/inbox/spliced'], session.header.seedLength ?? 0)) {
       try {
         this.apply(event.data)
       } catch (error: unknown) {

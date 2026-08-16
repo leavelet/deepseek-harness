@@ -137,6 +137,7 @@ export function apply(ctx: Context, config: Config): void {
       key: 'todos',
       schema: todosProjectionSchema,
       init: () => null,
+      eventTypes: ['todo/write', 'turn/start'],
       apply: (state, event) => {
         if (event.type === 'todo/write') return event.data.todos
         if (event.type === 'turn/start') return null

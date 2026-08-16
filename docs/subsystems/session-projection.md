@@ -2,7 +2,7 @@
 
 English | [中文](session-projection.zh.md)
 
-The session-projection seam — a [capability seam](../capability-seams.md) through which domain host plugins serve whole current values of log-derived per-session state to client carriers: the Service Definition and registry ([dsh-session-projection](../../packages/session/session-projection), `ctx.sessionProjections`), domain contributors (each registering one pure unit), and carriers ([dsh-host-apiproxy](../../packages/host/apiproxy)'s history tail page and `session/projection` push frame). It is one optional capability, not part of the agent-loop spine. The framework drives, the domain computes: the registry subscribes to `session/event` once and folds every committed event through every unit; domains hold no subscriptions and clients never fold domain events — they receive finished values. Design authority: the [session-projection RFC](../../.agents/notes/proposed/architecture/2026-07-27-session-projection-and-command-log.md); drive/cache/feed contracts: the [package README](../../packages/session/session-projection/README.md).
+The session-projection seam — a [capability seam](../capability-seams.md) through which domain host plugins serve whole current values of log-derived per-session state to client carriers: the Service Definition and registry ([dsh-session-projection](../../packages/session/session-projection), `ctx.sessionProjections`), domain contributors (each registering one pure unit), and carriers ([dsh-host-apiproxy](../../packages/host/apiproxy)'s history tail page and `session/projection` push frame). It is one optional capability, not part of the agent-loop spine. The framework drives, the domain computes: the registry subscribes to `session/event` once, advances every unit's watermark for each committed event, and calls `apply` only for the event types that unit declared; domains hold no subscriptions and clients never fold domain events — they receive finished values. Design authority: the [session-projection RFC](../../.agents/notes/proposed/architecture/2026-07-27-session-projection-and-command-log.md); drive/cache/feed contracts: the [package README](../../packages/session/session-projection/README.md).
 
 Source: [`packages/session/session-projection/src/index.ts`](../../packages/session/session-projection/src/index.ts)
 
@@ -13,11 +13,12 @@ Source: [`packages/session/session-projection/src/index.ts`](../../packages/sess
 ```ts type-equiv
 /**
  * One domain's state-driven computation unit: three pure synchronous
- * functions plus declarations — never an opaque getter. The framework drives
- * `apply` on every committed session event; the domain holds no
- * subscriptions and owns only the mathematics. All three functions MUST be
- * synchronous (an async unit would tear the carriers' consistency cut) and
- * `state` MUST be plain JSON (the persisted-cache precondition).
+ * functions plus declarations — never an opaque getter. The framework
+ * advances the unit watermark on every committed event and drives `apply`
+ * only for {@link eventTypes}; the domain holds no subscriptions and owns
+ * only the mathematics. All three functions MUST be synchronous (an async
+ * unit would tear the carriers' consistency cut) and `state` MUST be plain
+ * JSON (the persisted-cache precondition).
  */
 interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {
   /** The projection key this unit owns (its `SessionProjectionMap` entry). */
@@ -29,6 +30,12 @@ interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {
    * @returns the initial state.
    */
   init(): S
+  /**
+   * Event types passed to {@link apply}, or `'all'` when every event affects
+   * the state. The registry advances the unit watermark across skipped events
+   * without decoding packed events of unrelated types.
+   */
+  eventTypes: readonly SessionEventType[] | 'all'
   /**
    * Pure transition: previous state + one committed event → next state. A
    * unit uninterested in an event MUST return the same state reference — an
@@ -90,7 +97,7 @@ type ProjectionChangeListener = (
 
 ## The registry: `ctx.sessionProjections`
 
-`SessionProjectionRegistry` ([signatures](#ctxsessionprojections--sessionprojectionregistry)) owns the drive: one `session/event` subscription, eager `apply` over every registered unit, and per-session per-unit watermark cells. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the in-memory log on first touch (event or read). Registration is an effect whose disposer rides the calling fiber: an unloaded domain plugin's key (with its cached cells) disappears from subsequent drives and snapshots, and clients read that as capability absence; duplicate keys throw. Domain plugins register under `ctx.inject(['sessionProjections'], …)` so headless assemblies without the registry stay unaffected.
+`SessionProjectionRegistry` ([signatures](#ctxsessionprojections--sessionprojectionregistry)) owns the drive: one `session/event` subscription, per-unit event-type filtering, and per-session per-unit watermark cells. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the indexed in-memory log on first touch (event or read). Skipped event types still advance the watermark without decoding unrelated packed chunks. Registration is an effect whose disposer rides the calling fiber: an unloaded domain plugin's key (with its cached cells) disappears from subsequent drives and snapshots, and clients read that as capability absence; duplicate keys throw. Domain plugins register under `ctx.inject(['sessionProjections'], …)` so headless assemblies without the registry stay unaffected.
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -122,6 +129,17 @@ The persisted projection cache service. Opens the `session_projcache` domain at 
 cachedSnapshot(meta: SessionHeader): ProjectionSnapshot | undefined
 
 /**
+ * Restore an exact detached-log projection cut from identity-matching cache
+ * rows. The supplied log remains authoritative: stale rows replay only their
+ * own suffix, missing or version-mismatched rows refold only their declared
+ * event types, and the refreshed checkpoint is written back fail-soft.
+ * @param meta - stored Session header identifying the cache lifecycle.
+ * @param log - stable complete logical log cut for the same inspection.
+ * @returns projection values at exactly `log.length - 1`.
+ */
+snapshotLog(meta: SessionHeader, log: SessionLogCut): ProjectionSnapshot
+
+/**
  * Durably checkpoint one live session NOW (both mandatory points call
  * this; tests and carriers may too). The registry cut is snapshotted at
  * this boundary (states are live references), then the whole record is
@@ -146,7 +164,7 @@ async write(session: Session): Promise<void>
 async coldSnapshot(id: SessionId, signal?: AbortSignal): Promise<ProjectionSnapshot>
 ```
 
-Types: [Session](session.md) · [SessionHeader](persistence.md) · [SessionId](core.md)
+Types: [Session](session.md) · [SessionHeader](persistence.md) · [SessionId](core.md) · [SessionLogCut](session.md)
 
 Source: [`packages/session/session-projection-cache/src/index.ts:71`](../../packages/session/session-projection-cache/src/index.ts)
 
@@ -154,7 +172,7 @@ Source: [`packages/session/session-projection-cache/src/index.ts:71`](../../pack
 
 ### `ctx.sessionProjections` — `SessionProjectionRegistry`
 
-`ctx.sessionProjections`: the projection unit table and its drive. The service subscribes to `session/event` once; every committed event passes every registered unit's `apply` (eager drive), and a changed state reference notifies the change feed with the schema-validated view. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the in-memory log on first touch (event or read). Registration is an effect (disposer rides the calling fiber): an unloaded domain plugin's key disappears from snapshots and clients read it as capability absence. Domain plugins register under `ctx.inject(['sessionProjections'], …)` so headless assemblies without the registry stay unaffected. Registrants sharing a key share one unit and are counted: the same tool package mounted in N agent presets registers N times, and the key survives until the last one unloads.
+`ctx.sessionProjections`: the projection unit table and its drive. The service subscribes to `session/event` once; every committed event advances every registered unit's watermark, while only declared event types reach `apply`. A changed state reference notifies the change feed with the schema-validated view. Cells build lazily — a unit registered after events flowed, or a session older than the registry, folds `init` over the in-memory log on first touch (event or read). Registration is an effect (disposer rides the calling fiber): an unloaded domain plugin's key disappears from snapshots and clients read it as capability absence. Domain plugins register under `ctx.inject(['sessionProjections'], …)` so headless assemblies without the registry stay unaffected. Registrants sharing a key share one unit and are counted: the same tool package mounted in N agent presets registers N times, and the key survives until the last one unloads.
 
 ```ts cordis-catalog
 /**
@@ -254,9 +272,30 @@ viewCheckpoint(checkpoint: ProjectionCheckpoint): Partial<SessionProjectionMap>
  *   refreshed checkpoint rows at that cut, ready for a durable write-back.
  */
 restore(checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: number): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }
+
+/**
+ * Cold full-log read over a stable Session cut. Selected-type definitions use
+ * the packed log index; an `'all'` definition still observes every event.
+ * @param checkpoint - persisted rows for one session (possibly stale or empty).
+ * @param log - stable complete logical log cut.
+ * @param baseSeq - first sequence represented by the supplied cut.
+ * @returns the projection snapshot and refreshed checkpoint at the cut end.
+ */
+restoreLog( checkpoint: ProjectionCheckpoint, log: SessionLogCut, baseSeq: number = 0, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }
+
+/**
+ * Initialize absent live cells from a persisted checkpoint and the Session's
+ * stable current log. Each unit resumes from its own usable watermark, so a
+ * missing or version-mismatched lightweight unit does not force unrelated
+ * units to replay packed stream events from seq zero. Existing cells remain
+ * authoritative and are never replaced.
+ * @param session - live Session whose absent cells should be initialized.
+ * @param checkpoint - persisted rows for the same Session lifecycle.
+ */
+restoreSession(session: Session, checkpoint: ProjectionCheckpoint): void
 ```
 
-Types: [Session](session.md) · [SessionEvent](session.md)
+Types: [Session](session.md) · [SessionEvent](session.md) · [SessionLogCut](session.md)
 
-Source: [`packages/session/session-projection/src/index.ts:171`](../../packages/session/session-projection/src/index.ts)
+Source: [`packages/session/session-projection/src/index.ts:181`](../../packages/session/session-projection/src/index.ts)
 <!-- END GENERATED cordis-surface -->

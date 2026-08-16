@@ -7,6 +7,13 @@ import type { ApprovalRequestId } from './index.ts'
 import { APPROVAL_POLICIES } from './index.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-user-approval'
+const APPROVAL_REPLAY_TYPES = [
+  'turn/start',
+  'turn/end',
+  'approval/asked',
+  'approval/decided',
+  'approval/policy',
+] as const
 const APPROVAL_OUTCOMES = ['allowed-once', 'rejected', 'cancelled', 'unavailable'] as const
 
 /** Cordis companion plugin name. */
@@ -64,7 +71,7 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   const seed = (session: Session): ApprovalTrace => {
     const trace: ApprovalTrace = { openTurn: null, pending: new Set() }
     traces.set(session, trace)
-    for (const event of session.events) {
+    for (const event of session.readLog().valuesOf(APPROVAL_REPLAY_TYPES)) {
       if (event.type === 'turn/start') trace.openTurn = event.data.turn
       else if (event.type === 'turn/end') trace.openTurn = null
       const transition = validateApprovalEvent(trace, event, fail)

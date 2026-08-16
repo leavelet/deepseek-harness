@@ -1,7 +1,7 @@
 /** Package-owned durable retry-event invariants. @module @deepseek-ai/dsh-llm-retry/invariant */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionLogCut } from '@deepseek-ai/dsh-session'
 import type { LlmFailure } from '@deepseek-ai/dsh-llm'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import type { InvariantFailure, InvariantInstaller } from '@deepseek-ai/dsh-invariants'
@@ -43,7 +43,8 @@ function validateFailure(value: unknown, fail: InvariantFailure): asserts value 
 
 /** Validate one retry record against the currently open request step. */
 function validateRetry(
-  history: readonly SessionEvent[],
+  history: SessionLogCut,
+  end: number,
   event: SessionEvent<'llm/retry'>,
   fail: InvariantFailure,
 ): void {
@@ -81,8 +82,11 @@ function validateRetry(
     fail(`llm/retry delayMs must be a finite number within 0..${MAX_TIMER_DELAY_MS}`)
   }
 
-  const turnBoundary = history.findLast(prior =>
-    prior.type === 'turn/start' || prior.type === 'turn/end')
+  let turnBoundary: SessionEvent<'turn/start' | 'turn/end'> | undefined
+  for (const prior of history.reverseValuesOf(['turn/start', 'turn/end'], 0, end)) {
+    turnBoundary = prior
+    break
+  }
   if (turnBoundary?.type !== 'turn/start') {
     fail('llm/retry must be appended inside an open turn')
   }
@@ -90,25 +94,32 @@ function validateRetry(
     fail(`llm/retry names turn ${turn}, but the open turn is ${turnBoundary.data.turn}`)
   }
 
-  const stepBoundary = history.findLast(prior =>
-    prior.type === 'step/start' || prior.type === 'step/end')
+  let stepBoundary: SessionEvent<'step/start' | 'step/end'> | undefined
+  for (const prior of history.reverseValuesOf(['step/start', 'step/end'], 0, end)) {
+    stepBoundary = prior
+    break
+  }
   if (stepBoundary?.type !== 'step/start') {
     fail('llm/retry must be appended inside an open step')
   }
   if (step !== stepBoundary.data.step || turn !== stepBoundary.data.turn) {
     fail(`llm/retry names turn ${turn}/step ${step}, but the open step is ${stepBoundary.data.turn}/${stepBoundary.data.step}`)
   }
-  const routedProvider = providerForOpenStep(history, turn, step)
+  const routedProvider = providerForOpenStep(history, turn, step, end)
   if (routedProvider !== provider) {
     fail(`llm/retry provider ${provider} does not match the failed request provider ${String(routedProvider)}`)
   }
 
-  const priorPolicyRetry = history.findLast((prior): prior is SessionEvent<'llm/retry'> =>
-    prior.type === 'llm/retry'
-    && prior.data.turn === turn
-    && prior.data.step === step
-    && prior.data.provider === provider
-    && prior.data.policyKey === policyKey)
+  let priorPolicyRetry: SessionEvent<'llm/retry'> | undefined
+  for (const prior of history.reverseValuesOf(['llm/retry'], 0, end)) {
+    if (prior.data.turn === turn
+      && prior.data.step === step
+      && prior.data.provider === provider
+      && prior.data.policyKey === policyKey) {
+      priorPolicyRetry = prior
+      break
+    }
+  }
   const expectedRetry = (priorPolicyRetry?.data.retry ?? 0) + 1
   if (retry !== expectedRetry) {
     fail(`llm/retry retry ${retry} must equal provider policy retry ${expectedRetry}`)
@@ -116,16 +127,19 @@ function validateRetry(
   if (priorPolicyRetry !== undefined && priorPolicyRetry.data.retryId !== retryId) {
     fail('llm/retry must preserve retryId across one provider-policy chain')
   }
-  if (priorPolicyRetry === undefined && history.some(prior =>
-    (prior.type === 'llm/retry' || prior.type === 'llm/retry-started')
-    && prior.data.retryId === retryId)) {
-    fail(`llm/retry retryId ${JSON.stringify(retryId)} is already owned by another chain`)
+  if (priorPolicyRetry === undefined) {
+    for (const prior of history.valuesOf(['llm/retry', 'llm/retry-started'], 0, end)) {
+      if (prior.data.retryId === retryId) {
+        fail(`llm/retry retryId ${JSON.stringify(retryId)} is already owned by another chain`)
+      }
+    }
   }
 }
 
 /** Validate one wait-complete transition against its scheduled attempt. */
 function validateStarted(
-  history: readonly SessionEvent[],
+  history: SessionLogCut,
+  end: number,
   event: SessionEvent<'llm/retry-started'>,
   fail: InvariantFailure,
 ): void {
@@ -133,23 +147,32 @@ function validateStarted(
   if (typeof retryId !== 'string' || retryId.length === 0) {
     fail('llm/retry-started retryId must be a non-empty string')
   }
-  const scheduled = history.findLast((prior): prior is SessionEvent<'llm/retry'> =>
-    prior.type === 'llm/retry' && prior.data.retryId === retryId && prior.data.retry === retry)
+  let scheduled: SessionEvent<'llm/retry'> | undefined
+  for (const prior of history.reverseValuesOf(['llm/retry'], 0, end)) {
+    if (prior.data.retryId === retryId
+      && prior.data.retry === retry) {
+      scheduled = prior
+      break
+    }
+  }
   if (scheduled === undefined) fail('llm/retry-started pairs no prior scheduled attempt')
   if (scheduled.data.turn !== turn || scheduled.data.step !== step) {
     fail('llm/retry-started turn/step must match its scheduled attempt')
   }
-  if (history.some(prior => prior.type === 'llm/retry-started'
-    && prior.data.retryId === retryId && prior.data.retry === retry)) {
-    fail('llm/retry-started repeats one scheduled attempt')
+  for (const prior of history.valuesOf(['llm/retry-started'], 0, end)) {
+    if (prior.data.retryId === retryId
+      && prior.data.retry === retry) {
+      fail('llm/retry-started repeats one scheduled attempt')
+    }
   }
 }
 
 /** Validate every retry record already present in one loaded session. */
 function validateSession(session: Session, fail: InvariantFailure): void {
-  for (const [index, event] of session.events.entries()) {
-    if (event.type === 'llm/retry') validateRetry(session.events.slice(0, index), event, fail)
-    else if (event.type === 'llm/retry-started') validateStarted(session.events.slice(0, index), event, fail)
+  const history = session.readLog()
+  for (const event of history.valuesOf(['llm/retry', 'llm/retry-started'])) {
+    if (event.type === 'llm/retry') validateRetry(history, event.seq, event, fail)
+    else validateStarted(history, event.seq, event, fail)
   }
 }
 
@@ -160,8 +183,9 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
   ctx.on('internal/dispatch', (_mode, eventName, args) => {
     if (eventName !== 'session/event') return
     const [session, event] = args as [Session, SessionEvent]
-    if (event.type === 'llm/retry') validateRetry(session.events, event, fail)
-    else if (event.type === 'llm/retry-started') validateStarted(session.events, event, fail)
+    const history = session.readLog()
+    if (event.type === 'llm/retry') validateRetry(history, event.seq, event, fail)
+    else if (event.type === 'llm/retry-started') validateStarted(history, event.seq, event, fail)
   }, { global: true })
 }, { inject: ['sessions'] })
 

@@ -174,7 +174,10 @@ export interface ConversationNodeDefinition<State = unknown> {
   readonly target?: string
   /**
    * Extract this Definition's stable business identity from one event.
-   * @param event - raw Session event; no Context or history access is available.
+   * History may coalesce consecutive Assistant deltas while preserving their
+   * accumulated content and semantic timing boundaries; live-tail events are
+   * the committed Session events. No Context or history access is available.
+   * @param event - event value supplied by the current history or live projection.
    * @returns identity and lifecycle role, or null when unrelated.
    */
   match(event: SessionEvent): ConversationMatchResult | null

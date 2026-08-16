@@ -19,7 +19,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { ZodType } from 'zod'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionEventType, SessionLogCut } from '@deepseek-ai/dsh-session'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -33,11 +33,12 @@ export type { SessionProjectionMap } from './types.ts'
 
 /**
  * One domain's state-driven computation unit: three pure synchronous
- * functions plus declarations — never an opaque getter. The framework drives
- * `apply` on every committed session event; the domain holds no
- * subscriptions and owns only the mathematics. All three functions MUST be
- * synchronous (an async unit would tear the carriers' consistency cut) and
- * `state` MUST be plain JSON (the persisted-cache precondition).
+ * functions plus declarations — never an opaque getter. The framework
+ * advances the unit watermark on every committed event and drives `apply`
+ * only for {@link eventTypes}; the domain holds no subscriptions and owns
+ * only the mathematics. All three functions MUST be synchronous (an async
+ * unit would tear the carriers' consistency cut) and `state` MUST be plain
+ * JSON (the persisted-cache precondition).
  */
 export interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {
   /** The projection key this unit owns (its `SessionProjectionMap` entry). */
@@ -49,6 +50,12 @@ export interface ProjectionDefinition<K extends keyof SessionProjectionMap, S> {
    * @returns the initial state.
    */
   init(): S
+  /**
+   * Event types passed to {@link apply}, or `'all'` when every event affects
+   * the state. The registry advances the unit watermark across skipped events
+   * without decoding packed events of unrelated types.
+   */
+  eventTypes: readonly SessionEventType[] | 'all'
   /**
    * Pure transition: previous state + one committed event → next state. A
    * unit uninterested in an event MUST return the same state reference — an
@@ -122,6 +129,7 @@ interface ErasedDefinition {
   key: string
   schema: { parse(value: unknown): unknown }
   init(): unknown
+  eventTypes: readonly SessionEventType[] | 'all'
   apply(state: unknown, event: SessionEvent): unknown
   view(state: unknown): unknown
   stateVersion: number
@@ -148,15 +156,17 @@ interface UnitCell {
 interface Registration {
   readonly def: ErasedDefinition
   readonly cells: WeakMap<Session, UnitCell>
+  readonly eventTypes: ReadonlySet<SessionEventType> | 'all'
   /** Live registrants sharing this unit; the last one out removes the key. */
   refs: number
 }
 
 /**
  * `ctx.sessionProjections`: the projection unit table and its drive. The
- * service subscribes to `session/event` once; every committed event passes
- * every registered unit's `apply` (eager drive), and a changed state
- * reference notifies the change feed with the schema-validated view.
+ * service subscribes to `session/event` once; every committed event advances
+ * every registered unit's watermark, while only declared event types reach
+ * `apply`. A changed state reference notifies the change feed with the
+ * schema-validated view.
  * Cells build lazily — a unit registered after events flowed, or a session
  * older than the registry, folds `init` over the in-memory log on first
  * touch (event or read). Registration is an effect (disposer rides the
@@ -199,7 +209,12 @@ export class SessionProjectionRegistry extends Service {
       const key = definition.key as string
       const existing = this.registrations.get(key)
       if (existing === undefined) {
-        this.registrations.set(key, { def: definition, cells: new WeakMap(), refs: 1 })
+        this.registrations.set(key, {
+          def: definition,
+          cells: new WeakMap(),
+          eventTypes: definition.eventTypes === 'all' ? 'all' : new Set(definition.eventTypes),
+          refs: 1,
+        })
       } else {
         // A differing `stateVersion` is the one incompatibility this can name:
         // the versioned contract says the cached state shape differs, so the
@@ -246,9 +261,10 @@ export class SessionProjectionRegistry extends Service {
    * @returns the snapshot; `values` is empty when no unit is registered.
    */
   snapshot(session: Session): ProjectionSnapshot {
+    this.initializeMissing(session, session.seq)
     const values: Record<string, unknown> = {}
     for (const registration of this.registrations.values()) {
-      const cell = this.cellFor(registration, session)
+      const cell = registration.cells.get(session) as UnitCell
       values[registration.def.key] = registration.def.schema.parse(registration.def.view(cell.state))
     }
     return { asOfSeq: session.seq - 1, values: values }
@@ -269,9 +285,10 @@ export class SessionProjectionRegistry extends Service {
    * @returns one row per registered key; empty when no unit is registered.
    */
   checkpoint(session: Session): ProjectionCheckpoint {
+    this.initializeMissing(session, session.seq)
     const rows: ProjectionCheckpoint = {}
     for (const registration of this.registrations.values()) {
-      const cell = this.cellFor(registration, session)
+      const cell = registration.cells.get(session) as UnitCell
       rows[registration.def.key] = {
         ver: registration.def.stateVersion,
         seq: cell.observedSeq,
@@ -355,8 +372,136 @@ export class SessionProjectionRegistry extends Service {
   restore(checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: number):
   { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint } {
     const endSeq = events.at(-1)?.seq ?? baseSeq - 1
+    return this.restoreEvents(checkpoint, events, baseSeq, endSeq)
+  }
+
+  /**
+   * Cold full-log read over a stable Session cut. Selected-type definitions use
+   * the packed log index; an `'all'` definition still observes every event.
+   * @param checkpoint - persisted rows for one session (possibly stale or empty).
+   * @param log - stable complete logical log cut.
+   * @param baseSeq - first sequence represented by the supplied cut.
+   * @returns the projection snapshot and refreshed checkpoint at the cut end.
+   */
+  restoreLog(
+    checkpoint: ProjectionCheckpoint,
+    log: SessionLogCut,
+    baseSeq: number = 0,
+  ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint } {
+    const cells = this.restoreLogCells(checkpoint, log, baseSeq, [...this.registrations.values()], false)
     const values: Record<string, unknown> = {}
     const refreshed: ProjectionCheckpoint = {}
+    const endSeq = log.length - 1
+    for (const cell of cells) {
+      const def = cell.registration.def
+      values[def.key] = def.schema.parse(def.view(cell.state))
+      refreshed[def.key] = { ver: def.stateVersion, seq: endSeq, val: cell.state }
+    }
+    return {
+      snapshot: { asOfSeq: endSeq, values },
+      checkpoint: refreshed,
+    }
+  }
+
+  /**
+   * Initialize absent live cells from a persisted checkpoint and the Session's
+   * stable current log. Each unit resumes from its own usable watermark, so a
+   * missing or version-mismatched lightweight unit does not force unrelated
+   * units to replay packed stream events from seq zero. Existing cells remain
+   * authoritative and are never replaced.
+   * @param session - live Session whose absent cells should be initialized.
+   * @param checkpoint - persisted rows for the same Session lifecycle.
+   */
+  restoreSession(session: Session, checkpoint: ProjectionCheckpoint): void {
+    const missing = [...this.registrations.values()]
+      .filter(registration => registration.cells.get(session) === undefined)
+    if (missing.length === 0) return
+
+    const log = session.readLog()
+    const cells = this.restoreLogCells(checkpoint, log, 0, missing, true)
+    // Validate every restored value before publishing any cell. A corrupt
+    // cache row is a shortcut failure, not permission to leave a partially
+    // initialized registry state behind.
+    for (const cell of cells) {
+      const def = cell.registration.def
+      def.schema.parse(def.view(cell.state))
+    }
+    const observedSeq = log.length - 1
+    for (const cell of cells) {
+      cell.registration.cells.set(session, { state: cell.state, observedSeq })
+    }
+  }
+
+  /** Restore selected registrations from independent checkpoint watermarks. */
+  private restoreLogCells(
+    checkpoint: ProjectionCheckpoint,
+    log: SessionLogCut,
+    baseSeq: number,
+    registrations: readonly Registration[],
+    detachCheckpointState: boolean,
+  ): Array<{ registration: Registration; state: unknown }> {
+    const endSeq = log.length - 1
+    const cells: Array<{ registration: Registration; state: unknown; from: number }> = []
+    const groups = new Map<number, Array<{ registration: Registration; state: unknown; from: number }>>()
+    for (const registration of registrations) {
+      const def = registration.def
+      const row = checkpoint[def.key]
+      const usable = row !== undefined
+        && row.ver === def.stateVersion
+        && row.seq >= baseSeq - 1
+        && row.seq <= endSeq
+      if (!usable && baseSeq > 0) {
+        throw new Error(
+          `session projection ${JSON.stringify(def.key)} cannot restore from seq ${baseSeq}: `
+          + 'its checkpoint row is missing, version-mismatched, or beyond the supplied log end; re-read from seq 0',
+        )
+      }
+      const cell = {
+        registration,
+        state: usable
+          ? detachCheckpointState ? structuredClone(row.val) : row.val
+          : def.init(),
+        from: usable ? row.seq + 1 : baseSeq,
+      }
+      cells.push(cell)
+      if (cell.from >= log.length) continue
+      const group = groups.get(cell.from)
+      if (group === undefined) groups.set(cell.from, [cell])
+      else group.push(cell)
+    }
+
+    for (const [from, group] of groups) {
+      const all = group.some(cell => cell.registration.eventTypes === 'all')
+      const selected = new Set<SessionEventType>()
+      if (!all) {
+        for (const cell of group) {
+          for (const type of cell.registration.eventTypes as ReadonlySet<SessionEventType>) selected.add(type)
+        }
+      }
+      const events = all
+        ? log.values(from, log.length)
+        : log.valuesOf([...selected], from, log.length)
+      for (const event of events) {
+        for (const cell of group) {
+          if (this.consumes(cell.registration, event)) {
+            cell.state = cell.registration.def.apply(cell.state, event)
+          }
+        }
+      }
+    }
+    return cells
+  }
+
+  /** Fold one logical event iterable into every registered projection unit. */
+  private restoreEvents(
+    checkpoint: ProjectionCheckpoint,
+    events: Iterable<SessionEvent>,
+    baseSeq: number,
+    endSeq: number,
+  ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint } {
+    const values: Record<string, unknown> = {}
+    const refreshed: ProjectionCheckpoint = {}
+    const cells: Array<{ registration: Registration; state: unknown; from: number }> = []
     for (const registration of this.registrations.values()) {
       const def = registration.def
       const row = checkpoint[def.key]
@@ -370,13 +515,19 @@ export class SessionProjectionRegistry extends Service {
           + 'its checkpoint row is missing, version-mismatched, or beyond the supplied log end; re-read from seq 0',
         )
       }
-      let state = usable ? row.val : def.init()
-      const from = usable ? row.seq : baseSeq - 1
-      for (const event of events) {
-        if (event.seq > from) state = def.apply(state, event)
+      cells.push({ registration, state: usable ? row.val : def.init(), from: usable ? row.seq : baseSeq - 1 })
+    }
+    for (const event of events) {
+      for (const cell of cells) {
+        if (event.seq > cell.from && this.consumes(cell.registration, event)) {
+          cell.state = cell.registration.def.apply(cell.state, event)
+        }
       }
-      values[def.key] = def.schema.parse(def.view(state))
-      refreshed[def.key] = { ver: def.stateVersion, seq: endSeq, val: state }
+    }
+    for (const cell of cells) {
+      const def = cell.registration.def
+      values[def.key] = def.schema.parse(def.view(cell.state))
+      refreshed[def.key] = { ver: def.stateVersion, seq: endSeq, val: cell.state }
     }
     return {
       snapshot: { asOfSeq: endSeq, values: values },
@@ -384,34 +535,51 @@ export class SessionProjectionRegistry extends Service {
     }
   }
 
-  /** Fold one unit from init over `events`, producing a cell watermarked at the last folded event. */
-  private buildCell(def: ErasedDefinition, events: readonly SessionEvent[]): UnitCell {
-    let state = def.init()
-    for (const event of events) state = def.apply(state, event)
-    return { state, observedSeq: (events.at(-1)?.seq ?? -1) }
+  /** Build every absent unit cell through one logical log scan. */
+  private initializeMissing(session: Session, end: number): void {
+    const missing = [...this.registrations.values()]
+      .filter(registration => registration.cells.get(session) === undefined)
+      .map(registration => ({
+        registration,
+        cell: { state: registration.def.init(), observedSeq: -1 } satisfies UnitCell,
+      }))
+    if (missing.length === 0) return
+
+    const all = missing.some(({ registration }) => registration.eventTypes === 'all')
+    const selected = new Set<SessionEventType>()
+    if (!all) {
+      for (const { registration } of missing) {
+        for (const type of registration.eventTypes as ReadonlySet<SessionEventType>) selected.add(type)
+      }
+    }
+    const cut = session.readLog()
+    const events = all ? cut.values(0, end) : cut.valuesOf([...selected], 0, end)
+    for (const event of events) {
+      for (const item of missing) {
+        if (this.consumes(item.registration, event)) {
+          item.cell.state = item.registration.def.apply(item.cell.state, event)
+        }
+      }
+    }
+    for (const item of missing) {
+      item.cell.observedSeq = end - 1
+      item.registration.cells.set(session, item.cell)
+    }
   }
 
-  /** Read (or lazily build, folding the full in-memory log) one unit's cell. */
-  private cellFor(registration: Registration, session: Session): UnitCell {
-    let cell = registration.cells.get(session)
-    if (cell === undefined) {
-      cell = this.buildCell(registration.def, session.events)
-      registration.cells.set(session, cell)
-    }
-    return cell
+  /** Whether one unit consumes this event rather than only advancing its watermark. */
+  private consumes(registration: Registration, event: SessionEvent): boolean {
+    return registration.eventTypes === 'all' || registration.eventTypes.has(event.type)
   }
 
   /** Eager drive: pass one committed event through every registered unit; notify on changed references. */
   private drive(session: Session, event: SessionEvent): void {
+    this.initializeMissing(session, event.seq)
     for (const registration of this.registrations.values()) {
-      let cell = registration.cells.get(session)
-      if (cell === undefined) {
-        // Late build mid-stream: fold history before this event (seq = log
-        // index, so the prefix slice is exact), then take the normal gate.
-        cell = this.buildCell(registration.def, session.events.slice(0, event.seq))
-        registration.cells.set(session, cell)
-      }
-      const next = registration.def.apply(cell.state, event)
+      const cell = registration.cells.get(session) as UnitCell
+      const next = this.consumes(registration, event)
+        ? registration.def.apply(cell.state, event)
+        : cell.state
       const changed = !Object.is(next, cell.state)
       cell.state = next
       cell.observedSeq = event.seq

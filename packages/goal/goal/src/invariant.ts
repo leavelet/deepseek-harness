@@ -7,6 +7,7 @@ import { applyGoalEvent, emptyGoalFoldState } from './fold.ts'
 import type { GoalFoldState } from './fold.ts'
 
 const PACKAGE_NAME = '@deepseek-ai/dsh-goal'
+const GOAL_REPLAY_TYPES = ['goal/change', 'user/message'] as const
 
 /** Cordis companion plugin name. */
 export const name = 'goal-invariant'
@@ -43,7 +44,7 @@ const install: InvariantInstaller = Object.assign((ctx: Context, fail: Invariant
 
   const seed = (session: Session): GoalFoldState => {
     const state = emptyGoalFoldState()
-    for (const event of session.events) applyChecked(state, event, fail)
+    for (const event of session.readLog().valuesOf(GOAL_REPLAY_TYPES)) applyChecked(state, event, fail)
     states.set(session, state)
     return state
   }

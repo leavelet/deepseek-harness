@@ -109,6 +109,7 @@ ProjectionDefinition<'tokenUsage', TokenUsageState> = {
   key: 'tokenUsage',
   schema: projectionSchema,
   init: () => ({ totals: zeroBuckets(), last: null }),
+  eventTypes: ['assistant/chunk', 'assistant/message'],
   apply: (state, event) => {
     let turn: number
     let step: number
@@ -165,6 +166,15 @@ ProjectionDefinition<'contextPressure', ContextPressureState> = {
   key: 'contextPressure',
   schema: pressureSchema,
   init: () => ({ surfaceTokens: 0 }),
+  eventTypes: [
+    'request/context',
+    'assistant/chunk',
+    'user/message',
+    'assistant/message',
+    'tool/result',
+    'compaction/summary',
+    'compaction/prune',
+  ],
   apply: (state, event) => {
     const fold = foldSurfaceProjection(state.claim, event)
     let next = state

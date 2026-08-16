@@ -102,6 +102,7 @@ export const sessionStatsProjectionDefinition: ProjectionDefinition<'sessionStat
     openStep: null,
     pendingCalls: {},
   }),
+  eventTypes: ['step/start', 'assistant/chunk', 'assistant/message', 'tool/call', 'tool/result', 'step/end', 'turn/end'],
   apply: (state, event) => {
     // Every uninteresting event returns the same reference (Object.is gates the change feed).
     switch (event.type) {

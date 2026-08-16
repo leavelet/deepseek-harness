@@ -13,7 +13,8 @@
  * @module @deepseek-ai/dsh-agent-presets/session
  */
 
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionLogCut } from '@deepseek-ai/dsh-session'
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -27,13 +28,36 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** The minimum a caller must supply to resolve a session's preset. */
-export interface PresetBearingSession {
+/** Expanded detached representation accepted by preset reconstruction. */
+export interface StoredPresetBearingSession {
   /** The session's creation header. */
   readonly header: SessionHeader
-  /** The session's event log, oldest first. */
+  /** The session's event log in ascending sequence order. */
   readonly events: readonly SessionEvent[]
 }
+
+/** Stable detached representation accepted by preset reconstruction. */
+export interface LogPresetBearingSession {
+  /** The session's creation header. */
+  readonly header: SessionHeader
+  /** Stable logical log cut, which may retain packed stream rows. */
+  readonly log: Pick<SessionLogCut, 'valuesOf'>
+}
+
+/** Live or detached representation accepted by preset reconstruction. */
+export type PresetBearingSession = Session | StoredPresetBearingSession | LogPresetBearingSession
+
+interface LivePresetState {
+  selected: string | undefined
+}
+
+const livePresetFolds = new SessionEventFold<LivePresetState>(
+  () => ({ selected: undefined }),
+  (state, event) => {
+    if (event.type === 'agent-preset/selected') state.selected = event.data.agentPreset
+  },
+  ['agent-preset/selected'],
+)
 
 /**
  * The preset a session actually runs, newest selection winning.
@@ -46,6 +70,16 @@ export interface PresetBearingSession {
  * @returns the preset id, or `undefined` when the deployment composes none.
  */
 export function resolveSessionPreset(session: PresetBearingSession): string | undefined {
+  if ('readLog' in session) {
+    return livePresetFolds.read(session).selected ?? session.header.agentPreset
+  }
+  if ('log' in session) {
+    let selected: string | undefined
+    for (const event of session.log.valuesOf(['agent-preset/selected'])) {
+      selected = event.data.agentPreset
+    }
+    return selected ?? session.header.agentPreset
+  }
   for (let index = session.events.length - 1; index >= 0; index -= 1) {
     const event = session.events[index]
     if (event?.type === 'agent-preset/selected') return event.data.agentPreset

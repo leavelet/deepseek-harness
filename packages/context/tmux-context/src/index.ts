@@ -179,9 +179,8 @@ function renderReading(location: TmuxLocation, turn: number): string {
  * cache state.
  */
 function latestInjectedState(agent: Agent): { state: string; time: number } | undefined {
-  for (const event of [...agent.session.events].reverse()) {
-    if (event.type === 'user/message'
-      && event.data.source.kind === 'plugin'
+  for (const event of agent.session.readLog().reverseValuesOf(['user/message'])) {
+    if (event.data.source.kind === 'plugin'
       && event.data.source.plugin === name) {
       const [block] = event.data.content
       if (block?.type !== 'text') return undefined

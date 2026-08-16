@@ -15,7 +15,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { snapshotJsonValue } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionId, SessionLogCut } from '@deepseek-ai/dsh-session'
 // Empty type import: applies the package's cordis Context merge
 // (`ctx.sessionPersistence`), which this service reads on the cold path.
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -130,6 +130,24 @@ export class SessionProjectionCache extends Service {
   }
 
   /**
+   * Restore an exact detached-log projection cut from identity-matching cache
+   * rows. The supplied log remains authoritative: stale rows replay only their
+   * own suffix, missing or version-mismatched rows refold only their declared
+   * event types, and the refreshed checkpoint is written back fail-soft.
+   * @param meta - stored Session header identifying the cache lifecycle.
+   * @param log - stable complete logical log cut for the same inspection.
+   * @returns projection values at exactly `log.length - 1`.
+   */
+  snapshotLog(meta: SessionHeader, log: SessionLogCut): ProjectionSnapshot {
+    const cached = this.recordFor(meta.id, identityOf(meta))?.rows ?? {}
+    const restored = this.ctx.sessionProjections.restoreLog(cached, log)
+    if (Object.keys(restored.checkpoint).length > 0) {
+      void this.putSoft(meta.id, identityOf(meta), restored.checkpoint, 'detached-log write-back')
+    }
+    return restored.snapshot
+  }
+
+  /**
    * Durably checkpoint one live session NOW (both mandatory points call
    * this; tests and carriers may too). The registry cut is snapshotted at
    * this boundary (states are live references), then the whole record is
@@ -199,6 +217,14 @@ export class SessionProjectionCache extends Service {
   // --- write-behind (throttle + mandatory points) ---
 
   private installWritePath(): void {
+    // Agent setup has committed every preset-owned projection registration by
+    // session publication. Seed those cells synchronously before the resume
+    // caller can append, while treating the cache as the optional shortcut it
+    // is: an invalid row never vetoes session creation.
+    this.ctx.on('session/created', (session: Session) => {
+      this.restoreLiveSoft(session)
+    })
+
     // Every committed event advances the dirty counter; turn/end is a
     // mandatory point (the durable value most reads want is the turn-final
     // one), count/interval throttle the in-turn stream.
@@ -236,6 +262,23 @@ export class SessionProjectionCache extends Service {
       }
       this.dirty.clear()
     }, 'sessionProjectionCache.timers')
+
+    // HMR may mount the cache after Sessions are already live. Existing cells
+    // remain authoritative; only absent cells are initialized.
+    for (const session of this.ctx.sessions.list()) this.restoreLiveSoft(session)
+  }
+
+  /** Initialize one live Session from its lifecycle-matching stored rows. */
+  private restoreLiveSoft(session: Session): void {
+    const record = this.recordFor(session.id, identityOf(session.header))
+    if (record === undefined) return
+    try {
+      this.ctx.sessionProjections.restoreSession(session, record.rows)
+      const rows = this.ctx.sessionProjections.checkpoint(session)
+      void this.putSoft(session.id, identityOf(session.header), rows, 'live restore write-back')
+    } catch (error) {
+      this.ctx.logger.warn(`session projection cache: live restore for "${session.id}" failed (registry will rebuild lazily): ${String(error)}`)
+    }
   }
 
   /**

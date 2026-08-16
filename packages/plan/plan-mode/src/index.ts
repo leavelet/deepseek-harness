@@ -28,6 +28,7 @@ import { z as zod } from 'zod'
 import type { ZodType } from 'zod'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -148,33 +149,18 @@ interface PlanUnitState {
   wanted: boolean | null
 }
 
+/** Minimal incremental live fold used by request-time service reads. */
+interface PlanSessionState {
+  active: boolean
+  openTurn: boolean
+  atLastHeader: boolean | undefined
+}
+
 /** Wire payload schema of the `plan` projection. */
 const planProjectionSchema: ZodType<PlanProjection> = zod.object({
   active: zod.boolean(),
   pending: zod.boolean(),
 })
-
-/** Whether the log holds an opened turn without its closing `turn/end`. */
-function hasOpenTurn(events: readonly SessionEvent[]): boolean {
-  let open = false
-  for (const event of events) {
-    if (event.type === 'turn/start') open = true
-    else if (event.type === 'turn/end') open = false
-  }
-  return open
-}
-
-/** Plan state at the last logged request header, or `undefined` before the first header. */
-function planModeAtLastHeader(events: readonly SessionEvent[]): boolean | undefined {
-  let lastHeader = -1
-  let index = 0
-  for (const event of events) {
-    if (event.type === 'request/header') lastHeader = index
-    index++
-  }
-  if (lastHeader < 0) return undefined
-  return foldPlanMode(events, lastHeader + 1)
-}
 
 /**
  * `ctx.planMode`: owns logged plan state, applies and narrates selected state at step start,
@@ -193,11 +179,24 @@ export class PlanModeController extends Service {
    * result already narrates the transition.
    */
   private readonly pendingIntents = new WeakMap<Session, { active: boolean; narrate: boolean }>()
+  private readonly fold = new SessionEventFold<PlanSessionState>(
+    () => ({ active: false, openTurn: false, atLastHeader: undefined }),
+    (state, event) => {
+      if (event.type === 'plan/mode') state.active = event.data.active
+      else if (event.type === 'turn/start') state.openTurn = true
+      else if (event.type === 'turn/end') state.openTurn = false
+      else if (event.type === 'request/header') state.atLastHeader = state.active
+    },
+    ['plan/mode', 'turn/start', 'turn/end', 'request/header'],
+  )
 
   constructor(ctx: Context, config: PlanModeConfig = { section: '' }) {
     super(ctx, 'planMode')
     this.section = resolveConfig(config).section
     let disposed = false
+    ctx.on('session/event', (session, event) => {
+      this.fold.advance(session, event)
+    })
     // Pre-step is outside Session.append publication, so it can append the
     // log-only mode event inside an open turn without re-entering the session.
     // A failed append remains pending for a later accepted in-turn pre-step,
@@ -228,7 +227,7 @@ export class PlanModeController extends Service {
       text: (context) => {
         if (context.agent === undefined) return ''
         const pending = this.pendingIntents.get(context.agent.session)
-        return (pending?.active ?? foldPlanMode(context.agent.session.events)) ? this.section : ''
+        return (pending?.active ?? this.loggedState(context.agent.session).active) ? this.section : ''
       },
     })
 
@@ -246,6 +245,7 @@ export class PlanModeController extends Service {
         key: 'plan',
         schema: planProjectionSchema,
         init: () => ({ active: false, wanted: null }),
+        eventTypes: ['command/run', 'plan/mode'],
         apply: (state, event) => {
           if (event.type === 'command/run' && event.data.name === 'plan') {
             if (event.data.args === undefined) return state
@@ -285,7 +285,7 @@ export class PlanModeController extends Service {
                 // Repeat the queued wording while an exit still awaits the
                 // next accepted pre-step; only a truly inactive session reads
                 // idempotent.
-                return foldPlanMode(agent.session.events)
+                return this.loggedState(agent.session).active
                   ? { kind: 'success', text: 'Leaving plan mode (applies from the next step).' }
                   : { kind: 'success', text: 'Plan mode is already inactive.' }
             }
@@ -321,7 +321,7 @@ export class PlanModeController extends Service {
       execute: async (args, exec) => {
         const agent = exec.agent
         if (agent === undefined) throw new Error(`${EXIT_PLAN_MODE} requires a calling agent (no session to switch)`)
-        if (!foldPlanMode(agent.session.events)) {
+        if (!this.loggedState(agent.session).active) {
           throw new Error(`${EXIT_PLAN_MODE} is only available in plan mode`)
         }
         if (!/^#\s+\S/.test(args.plan.trim())) {
@@ -401,7 +401,7 @@ export class PlanModeController extends Service {
    * @returns Current logged state plus a pending selection, when present.
    */
   get(agent: Agent): { active: boolean; pending?: boolean } {
-    const active = foldPlanMode(agent.session.events)
+    const active = this.loggedState(agent.session).active
     const pending = this.pendingIntents.get(agent.session)
     return pending === undefined ? { active } : { active, pending: pending.active }
   }
@@ -425,15 +425,16 @@ export class PlanModeController extends Service {
   set(agent: Agent, active: boolean): 'committed' | 'queued' | 'cancelled' | 'noop' {
     const session = agent.session
     const pending = this.pendingIntents.get(session)
-    const target = pending?.active ?? foldPlanMode(session.events)
+    const state = this.loggedState(session)
+    const target = pending?.active ?? state.active
     if (active === target) return 'noop'
-    if (hasOpenTurn(session.events)) {
+    if (state.openTurn) {
       this.pendingIntents.set(session, { active, narrate: true })
-      return foldPlanMode(session.events) === active ? 'cancelled' : 'queued'
+      return state.active === active ? 'cancelled' : 'queued'
     }
     // No open turn: commit now. Delete only after append succeeds so a
     // failed durable write leaves the selection retryable, not dropped.
-    if (active === foldPlanMode(session.events)) {
+    if (active === state.active) {
       this.pendingIntents.delete(session)
       return 'cancelled'
     }
@@ -449,7 +450,7 @@ export class PlanModeController extends Service {
     const pending = this.pendingIntents.get(session)
     if (pending === undefined) return
     const target = pending.active
-    if (target === foldPlanMode(session.events)) {
+    if (target === this.loggedState(session).active) {
       this.pendingIntents.delete(session)
       return
     }
@@ -461,7 +462,7 @@ export class PlanModeController extends Service {
 
   /** Build a user-switch notice when the last logged header described the other mode. */
   private narration(session: Session, target: boolean): UserMessage | undefined {
-    const told = planModeAtLastHeader(session.events)
+    const told = this.loggedState(session).atLastHeader
     if (told === undefined || told === target) return
     const text = target
       ? 'The user switched this session to plan mode.'
@@ -471,6 +472,11 @@ export class PlanModeController extends Service {
       // The narration is already one sentence, so it is its own summary.
       source: { kind: 'plugin', plugin: 'plan-mode', form: 'notice', summary: text },
     })
+  }
+
+  /** Replay an unseen suffix and return the current live fold. */
+  private loggedState(session: Session): PlanSessionState {
+    return this.fold.read(session)
   }
 }
 

@@ -8,7 +8,7 @@ English | [中文](2026-07-29-human-transcript-append-origin.zh.md)
 
 The terminal and the host history gateway both treated the model-visible surface as the human transcript. A successful compaction replaces a surface range with one checkpoint node, so the moment that replacement landed the terminal dropped every message it shadowed — conversation the user had already read — and re-ran that destructive rebuild on any later replacement. The same confusion reached pagination: `maxMessages` counted every `user/message` and `assistant/message` in the window, so a model-only replacement copy consumed a page slot the human never filled, and the cut could land between a compaction's log-only `compaction/summary` event and the replacement that cites it.
 
-Nothing was lost from the log. `Session.events` still held every original message and full tool result; the surface only decides what the model is sent next. The defect was entirely in the projection.
+Nothing was lost from the logical log. It still held every original message and full tool result; the surface only decides what the model is sent next. The defect was entirely in the projection.
 
 ## Decision
 
@@ -18,13 +18,13 @@ The terminal replays the transcript from append-origin surface events and keeps 
 
 A checkpoint is recognized through the compaction seam's own contract — `isCompactCheckpointSource`, the backend-independent marker `CompactionEngine` requires on the replacement user message — so the terminal depends on the declared vocabulary, not on the shape of the replacement. `dsh-session-reference` already consumes that predicate to project another session's log; this is the same question asked by a different reader. Other replacements are silent: a pruned `tool/result` and a regenerated `assistant/message` rewrite one node for the model and mark no boundary in the conversation.
 
-`session.history` counts only append-origin messages toward `maxMessages`. Each page remains one contiguous raw event range, so a compaction's `compaction/summary` event stays on the page of the replacement that cites it.
+`session.history` counts only append-origin messages toward `maxMessages`. The Host selects one contiguous durable range, so a compaction's `compaction/summary` event stays on the page of the replacement that cites it, then returns a smaller sequence-span projection. Completed Assistant streams omit redundant transport chunks, unfinished delta runs coalesce, and `HistoryEntry.firstSeq` plus `event.seq` preserve the represented durable interval. The browser prepends pages by those intervals and joins the projected tail to the unmodified live `session/event` stream at the next seq.
 
 No persisted event, RPC envelope, compaction transaction, or model-visible surface changed, and no migration is required.
 
-## Deferred
+## Related projections
 
-The browser client is fixed separately, in [the web transcript projection note](2026-07-30-web-transcript-log-ordered-projection.md): it projects the same append-origin transcript in log order and renders a marker component, and it closes the pagination hole this change opened — because `session.history` no longer spends quota on the checkpoint, it never cuts on the checkpoint and its cited source events as a unit, so a page can carry a checkpoint citing a `surfaceOp.start` outside the window, which the browser's surface fold rejected. That hole predates this change (counting could already run past a checkpoint into the range it shadows), but when the checkpoint was the oldest counted message, the old pagination rule happened to include the whole shadowed range on the same page.
+The browser client implementation is owned by [the web transcript projection note](2026-07-30-web-transcript-log-ordered-projection.md). It projects the same append-origin transcript in seq order, renders the compaction marker, consumes the Host's sequence-span history entries, and appends the unmodified live tail. A checkpoint may cite a `surfaceOp.start` outside the loaded window without requiring the browser to replay the model surface or materialize the shadowed range.
 
 The terminal's [archived live compaction progress decision](../../archived/feature/2026-07-30-compaction-progress-visibility.md) uses standalone bracket events to drive the existing one-cell indicator. It does not change the completion marker owned here or add scale: the checkpoint's `sourceEventSeqs` remain available for a separately justified count or range. Progress therefore needs neither marker-content changes nor a prerequisite `renderReplacement(event)` extraction.
 
@@ -42,7 +42,7 @@ The terminal's [archived live compaction progress decision](../../archived/featu
 
 ## Consequences
 
-Compaction no longer erases terminal history; a session compacted several times shows one marker per landed compaction, in log order. Pagination pages can carry more raw events than before, because quota is spent only on messages a human or model actually produced.
+Compaction no longer erases terminal history; a session compacted several times shows one marker per landed compaction, in log order. A page's selected durable range may still cover many transport events, but the wire projection can represent them with far fewer entries because quota is spent only on messages a human or model actually produced and redundant completed-stream chunks do not cross the transport boundary.
 
 `rebuildTranscript` now materializes a component per append-origin event in the whole log, and it runs on mount, on a terminal color-scheme change, and on every reasoning toggle. Compaction used to bound that work for exactly the long sessions compaction serves, so the cost now grows with session length instead of with the surface. That is the trade the fix exists to make — preserved history is the point — but a windowing or reuse strategy belongs to whoever first measures a slow rebuild, not to a later profiler wondering why the work grew.
 

@@ -11,7 +11,8 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type AgentFactory } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, sessionLogCutFromEvents, type Session } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import { RpcId, type RpcRequest } from '../src/api/rpc.ts'
 import type { HostFrame } from '../src/api/events.ts'
@@ -26,6 +27,11 @@ import { describe, expect, it } from 'vitest'
 let nextRpc = 0
 function request<P>(payload: P): RpcRequest<P> {
   return { rpcId: RpcId(`preset-${String(nextRpc++)}`), payload }
+}
+
+function inspection(meta: SessionHeader, events: readonly SessionEvent[]) {
+  const log = sessionLogCutFromEvents(events)
+  return { meta, log, events: log.materialize() }
 }
 
 /** Minimal live agent; the gateway only needs identity and its session. */
@@ -691,13 +697,12 @@ describe('session.history presenter scope', () => {
     // and every turn after it ran under the newer composition. Reading the
     // header would render that history through the older preset's layer,
     // where the tools it is made of have no presenter at all.
-    const meta = { id: SessionId('p4'), createdAt: 1, cwd: '/tmp/p4', agentPreset: 'standard' }
+    const meta = { version: 0, id: SessionId('p4'), createdAt: 1, cwd: '/tmp/p4', agentPreset: 'standard' }
     const { api } = await harness(['standard', 'minimal'], {
       list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({
-        meta,
-        events: [{ type: 'agent-preset/selected', seq: 1, time: 0, data: { agentPreset: 'minimal' } }],
-      }),
+      inspect: () => Promise.resolve(inspection(meta, [
+        { type: 'agent-preset/selected', seq: 0, time: 0, data: { agentPreset: 'minimal' } },
+      ])),
     })
 
     standingKeyRequests.length = 0
@@ -709,10 +714,10 @@ describe('session.history presenter scope', () => {
 
   it('serves a COLD transcript whose standing mount is no longer usable', async () => {
     // A genuinely cold session: persistence knows it, no live agent exists.
-    const meta = { id: SessionId('p3'), createdAt: 1, cwd: '/tmp/p3', agentPreset: 'standard' }
+    const meta = { version: 0, id: SessionId('p3'), createdAt: 1, cwd: '/tmp/p3', agentPreset: 'standard' }
     const { api } = await harness(['standard'], {
       list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({ meta, events: [] }),
+      inspect: () => Promise.resolve(inspection(meta, [])),
     })
     // The preset broke after the session ran: the roster rejects the mount.
     failingStandingKeys.add('standard')

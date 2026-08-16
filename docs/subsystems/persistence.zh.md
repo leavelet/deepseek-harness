@@ -201,10 +201,17 @@ declare class SessionPreparation implements Disposable {
 interface SessionInspection {
   /** Validated immutable session metadata. */
   readonly meta: SessionHeader
-  /** Validated contiguous logical event log. */
+  /** Stable validated logical log cut. */
+  readonly log: SessionLogCut
+  /**
+   * Complete validated logical event log. Access may materialize every event;
+   * bounded and selected-type consumers use {@link log} instead.
+   */
   readonly events: readonly SessionEvent[]
 }
 ```
+
+`log` 是主要读取接口：它捕获一个不可变的逻辑前缀，并支持点读取、区间迭代、反向迭代和按类型迭代，无需构造完整事件数组。`events` 继续作为惰性兼容视图，只供导出、全文索引等本质上需要完整日志的操作使用。
 
 ## 轻量源修订号
 
@@ -381,5 +388,5 @@ abstract listSnapshots(signal?: AbortSignal): Promise<SessionPersistenceSnapshot
 
 Types: [SessionEvent](session.md) · [SessionId](core.md)
 
-Source: [`packages/session/session-persistence/src/index.ts:84`](../../packages/session/session-persistence/src/index.ts)
+Source: [`packages/session/session-persistence/src/index.ts:92`](../../packages/session/session-persistence/src/index.ts)
 <!-- END GENERATED cordis-surface -->

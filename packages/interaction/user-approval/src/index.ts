@@ -11,6 +11,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type CallId } from '@deepseek-ai/dsh-llm'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
+import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 
@@ -118,22 +119,6 @@ export function effectiveApprovalPolicy(events: readonly SessionEvent[]): Approv
 }
 
 /**
- * Whether the log currently sits inside an open turn (a `turn/start` not yet
- * closed by a `turn/end`) — the {@link ApprovalService.request} precondition.
- * The audit pair must be turn-enclosed: the turn is the durable log's
- * commit/replay boundary, so a bare event appended between turns is
- * indistinguishable from a crash tail and silently dropped on reload.
- */
-function hasOpenTurn(events: readonly SessionEvent[]): boolean {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const type = (events[index] as SessionEvent).type
-    if (type === 'turn/start') return true
-    if (type === 'turn/end') return false
-  }
-  return false
-}
-
-/**
  * Append the sole durable representation of a session policy override. Invalid
  * values throw before the log changes; consumers fold the new value on each read.
  * @param session - the session the override belongs to.
@@ -184,6 +169,12 @@ export interface Config {
   readonly policy?: ApprovalPolicy
 }
 
+/** Incremental policy and turn fold for one Session object. */
+interface ApprovalSessionState {
+  override: ApprovalPolicy | undefined
+  openTurn: boolean
+}
+
 /**
  * Approval service that applies session policy before answerers and logs every
  * ask/outcome pair to the requesting session. It exposes deterministic policy
@@ -194,8 +185,22 @@ export class ApprovalService extends Service {
     policy: z.union(['ask', 'never'] as const).default('ask'),
   })
 
+  private readonly fold = new SessionEventFold<ApprovalSessionState>(
+    () => ({ override: undefined, openTurn: false }),
+    (state, event) => {
+      if (event.type === 'approval/policy') state.override = event.data.policy
+      else if (event.type === 'turn/start') state.openTurn = true
+      else if (event.type === 'turn/end') state.openTurn = false
+    },
+    ['approval/policy', 'turn/start', 'turn/end'],
+  )
+
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'approval')
+
+    ctx.on('session/event', (session, event) => {
+      this.fold.advance(session, event)
+    })
 
     const effective = (agent: Agent): ApprovalPolicy => this.effectivePolicy(agent.session)
 
@@ -256,7 +261,7 @@ export class ApprovalService extends Service {
    */
   async request(req: ApprovalRequest): Promise<ApprovalOutcome> {
     const session = req.agent.session
-    if (!hasOpenTurn(session.events)) {
+    if (!this.fold.read(session).openTurn) {
       throw new Error(
         'approval.request() outside an open turn: the approval/asked + approval/decided audit pair '
         + 'must be turn-enclosed (a bare event between turns is crash-tail garbage on reload). '
@@ -292,7 +297,7 @@ export class ApprovalService extends Service {
    * @returns the last logged policy, or `undefined` without one.
    */
   overrideOf(session: Session): ApprovalPolicy | undefined {
-    return effectiveApprovalPolicy(session.events)
+    return this.fold.read(session).override
   }
 
   /**

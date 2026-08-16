@@ -80,6 +80,8 @@ const goalProjectionSchema: ZodType<GoalProjection | null> = zod.union([
   zod.null(),
 ]) as ZodType<GoalProjection | null>
 
+const GOAL_FOLD_EVENT_TYPES = ['goal/change', 'user/message'] as const
+
 /**
  * Light last-wins fold of the `goal` projection unit. Unlike the strict
  * replay fold (fold.ts: transition validation, fail-loud on malformed
@@ -206,6 +208,7 @@ export class GoalService extends TypertRemoteService {
         key: 'goal',
         schema: goalProjectionSchema,
         init: () => null,
+        eventTypes: ['goal/change'],
         apply: applyGoalProjection,
         view: state => state,
         stateVersion: 4,
@@ -422,7 +425,7 @@ export class GoalService extends TypertRemoteService {
     let cache = this.caches.get(session)
     if (cache !== undefined) return cache
     const state = emptyGoalFoldState()
-    for (const event of session.events) applyGoalEvent(state, event)
+    for (const event of session.readLog().valuesOf(GOAL_FOLD_EVENT_TYPES)) applyGoalEvent(state, event)
     cache = {
       state,
       activation: 'disarmed',
@@ -435,15 +438,16 @@ export class GoalService extends TypertRemoteService {
 
   /** Incrementally observe durable events and reconcile local activation intent. */
   private sync(session: Session, cache: GoalCache): void {
-    for (const event of session.events.slice(cache.observedSeq)) {
+    const log = session.readLog()
+    for (const event of log.valuesOf(GOAL_FOLD_EVENT_TYPES, cache.observedSeq)) {
       applyGoalEvent(cache.state, event)
       if (event.type === 'goal/change') {
         cache.activation = cache.pendingActivation?.seq === event.seq
           ? cache.pendingActivation.activation
           : 'disarmed'
       }
-      cache.observedSeq += 1
     }
+    cache.observedSeq = log.length
   }
 
   /** Build a new revision with one replacement phase. */

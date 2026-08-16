@@ -132,7 +132,7 @@ export interface ConversationViewDefinitions {
 
 /**
  * Session-owned incremental engine that assembles business Contexts from a
- * contiguous Event window and materializes registered view snapshots.
+ * sequence-ordered Event projection and materializes registered view snapshots.
  */
 export class ConversationNodeAssembler implements ConversationViewSnapshotStore {
   private readonly contexts = new Map<string, InternalContext>()
@@ -161,7 +161,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
 
   /**
    * Replace the complete loaded window after open, resync, or gap repair.
-   * @param entries - complete contiguous window.
+   * @param entries - complete sequence-ordered history projection.
    * @param hasMore - whether older history remains outside the window.
    * @returns immediate publication request.
    */
@@ -187,7 +187,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
   }
 
   /**
-   * Add one contiguous live tail event without scanning existing Contexts.
+   * Add one contiguous committed live-tail event without scanning existing Contexts.
    * @param input - appended Event and optional wire view.
    * @returns highest requested publication cadence.
    */

@@ -40,6 +40,7 @@ const lastUserUnit = (): ProjectionDefinition<'test/last-user', LastUserState> =
   key: 'test/last-user',
   schema: z.union([z.object({ text: z.string() }), z.null()]),
   init: () => null,
+  eventTypes: ['user/message'],
   apply: (state, event) => (event.type === 'user/message'
     ? { text: (event.data.content[0] as { text?: string }).text ?? '' }
     : state),

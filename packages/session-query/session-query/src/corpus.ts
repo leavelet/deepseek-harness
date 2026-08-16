@@ -109,7 +109,7 @@ export class SessionCorpus {
     assertSessionHeadersCompatible(loaded.meta, listed)
     const snapshot = {
       header: structuredClone(loaded.meta),
-      events: loaded.events.map(event => structuredClone(event)),
+      events: Array.from(loaded.log.values(), event => structuredClone(event)),
     }
     signal?.throwIfAborted()
     return snapshot
@@ -185,7 +185,7 @@ export class SessionCorpus {
         assertSessionHeadersCompatible(loaded.meta, listed)
         resolved.set(sessionId, projectSource(sessionId, {
           header: loaded.meta,
-          events: loaded.events,
+          events: loaded.log.materialize(),
         }, project, signal))
       } catch (error: unknown) {
         if (signal?.aborted) signal.throwIfAborted()
@@ -239,7 +239,7 @@ function projectSource<Value>(
 }
 
 function sourceLive(session: Session): LogicalSessionSource {
-  return { header: session.header, events: session.events }
+  return { header: session.header, events: session.readLog().materialize() }
 }
 
 function orderedResults<Value>(
@@ -292,7 +292,7 @@ async function inspectPersisted(
 function snapshotLive(session: Session): LogicalSession {
   return {
     header: structuredClone(session.header),
-    events: session.events.map(event => structuredClone(event)),
+    events: Array.from(session.readLog().values(), event => structuredClone(event)),
   }
 }
 

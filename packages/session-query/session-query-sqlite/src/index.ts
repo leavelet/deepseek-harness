@@ -508,7 +508,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
             const loaded = await persistence.inspect(entry.header.id, signal)
             assertNotAborted(signal)
             assertSessionHeadersCompatible(entry.header, loaded.meta)
-            entry.loaded = observeSession(loaded.meta, loaded.events)
+            entry.loaded = observeSession(loaded.meta, loaded.log.materialize())
           }
           assertNotAborted(signal)
           const afterSnapshots = await persistence.listSnapshots(signal)
@@ -854,12 +854,12 @@ function selectedDocumentsParams(query: string, persistenceVisible: boolean): Ar
 }
 
 function observeLive(session: Session): ObservedSession {
-  return observeSession(session.header, session.events)
+  return observeSession(session.header, session.readLog().values())
 }
 
-function observeSession(header: SessionHeader, events: readonly SessionEvent[]): ObservedSession {
+function observeSession(header: SessionHeader, events: Iterable<SessionEvent>): ObservedSession {
   const detachedHeader = structuredClone(header)
-  const detachedEvents = events.map(event => structuredClone(event))
+  const detachedEvents = Array.from(events, event => structuredClone(event))
   return {
     header: detachedHeader,
     documents: buildSessionEventSearchDocuments(detachedHeader.id, detachedEvents),
