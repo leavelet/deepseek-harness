@@ -5,7 +5,7 @@ import type {
   ProcessIdentity,
   ProcessInspector,
 } from '@deepseek-ai/dsh-subprocess-local/src/process-inspector.ts'
-import type { SubprocessTerminalSignal } from '@deepseek-ai/dsh-subprocess'
+import type { SubprocessTerminalInspectOptions, SubprocessTerminalSignal } from '@deepseek-ai/dsh-subprocess'
 
 class FakePty {
   pid = 123
@@ -59,15 +59,28 @@ class FakeInspector implements ProcessInspector {
   readonly alive = new Set<number>()
   readonly groups: Array<[number, SubprocessTerminalSignal]> = []
   readonly processes: Array<[number, 'SIGTERM' | 'SIGKILL']> = []
+  readonly observationAges: Array<number | undefined> = []
   throwGroup = false
   throwProcess = false
   removeOnSignal = true
 
   foregroundPgid() { return this.pgid }
-  isStdinWaiting() { return this.waiting }
-  processTree() { return this.root === undefined ? this.members : [this.root, ...this.members] }
-  processSession() { return this.sessionMembers }
-  isAlive(identity: ProcessIdentity) { return this.alive.has(identity.pid) }
+  isStdinWaiting(_pgid: number, maxObservationAgeMs?: number) {
+    this.observationAges.push(maxObservationAgeMs)
+    return this.waiting
+  }
+  processTree(_rootPid: number, maxObservationAgeMs?: number) {
+    this.observationAges.push(maxObservationAgeMs)
+    return this.root === undefined ? this.members : [this.root, ...this.members]
+  }
+  processSession(_sessionId: number, maxObservationAgeMs?: number) {
+    this.observationAges.push(maxObservationAgeMs)
+    return this.sessionMembers
+  }
+  isAlive(identity: ProcessIdentity) {
+    return (identity.pid === this.root?.pid && identity.started === this.root.started)
+      || this.alive.has(identity.pid)
+  }
   signalGroup(pgid: number, signal: SubprocessTerminalSignal) {
     if (this.throwGroup) throw new Error('group failed')
     this.groups.push([pgid, signal])
@@ -173,8 +186,13 @@ describe('LocalTerminalHandle', () => {
     pty.emitData('hello €')
     await handle.write('input\r')
     expect(pty.writes).toEqual(['input\r'])
-    expect(await handle.inspectForeground()).toEqual({ processGroupId: 456, inputWaiting: true })
+    inspector.observationAges.length = 0
+    const options: SubprocessTerminalInspectOptions = { maxObservationAgeMs: 50 }
+    expect(await handle.inspectForeground(options)).toEqual({ processGroupId: 456, inputWaiting: true })
+    expect(inspector.observationAges).toEqual([50, 50, 50])
+    inspector.observationAges.length = 0
     expect(await handle.signalForeground('SIGINT')).toBe(456)
+    expect(inspector.observationAges).toEqual([0, 0, 0])
     expect(inspector.groups).toEqual([[456, 'SIGINT']])
 
     pty.emitExit(7, 9)

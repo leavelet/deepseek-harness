@@ -437,7 +437,9 @@ export class LocalPtySession implements TerminalBackendSession {
         this.settleActive('session_exit')
         return
       }
-      const foreground = await this.terminal.inspectForeground()
+      const foreground = await this.terminal.inspectForeground({
+        maxObservationAgeMs: this.config.pollIntervalMs,
+      })
       if (this.active !== operation || this.closing || this.interrupting === operation) return
       const idleFor = Date.now() - this.lastOutputAt
       if (this.promptSeen && foreground !== undefined && this.shellPgid === undefined) {

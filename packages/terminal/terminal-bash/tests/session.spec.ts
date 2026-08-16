@@ -6,6 +6,7 @@ import type { TerminalSendOperation, TerminalSessionStatus, TerminalSignal } fro
 import type {
   SubprocessOutcome,
   SubprocessTerminalHandle,
+  SubprocessTerminalInspectOptions,
   SubprocessTerminalSignal,
 } from '@deepseek-ai/dsh-subprocess'
 import { TerminalError } from '@deepseek-ai/dsh-terminal'
@@ -46,6 +47,7 @@ class FakeTerminal implements SubprocessTerminalHandle {
   readonly output = new PassThrough()
   readonly writes: string[] = []
   readonly kills: string[] = []
+  readonly inspectionOptions: Array<SubprocessTerminalInspectOptions | undefined> = []
   readonly outcome = Promise.withResolvers<SubprocessOutcome>()
   readonly done = this.outcome.promise
   throwWrite = false
@@ -86,7 +88,8 @@ class FakeTerminal implements SubprocessTerminalHandle {
     this.writes.push(data)
   }
 
-  async inspectForeground() {
+  async inspectForeground(options?: SubprocessTerminalInspectOptions) {
+    this.inspectionOptions.push(options)
     const processGroupId = this.inspector.foregroundPgid()
     return processGroupId === undefined
       ? undefined
@@ -157,19 +160,22 @@ describe('LocalPtySession readiness and output', () => {
 
     const inspect = terminal.inspectForeground.bind(terminal)
     let inspections = 0
-    terminal.inspectForeground = async () => {
+    terminal.inspectionOptions.length = 0
+    terminal.inspectForeground = async (options) => {
       inspections += 1
-      return await inspect()
+      return await inspect(options)
     }
     const operation = session.startSend({ text: 'true', submit: true })
     await Promise.resolve()
     await Promise.resolve()
     expect(inspections).toBe(1)
+    expect(terminal.inspectionOptions).toEqual([undefined])
 
     await vi.advanceTimersByTimeAsync(0)
     expect(inspections).toBe(1)
     terminal.emitData('\x1b]133;D;0\x07dsh> ')
     await vi.advanceTimersByTimeAsync(10)
+    expect(terminal.inspectionOptions.at(-1)).toEqual({ maxObservationAgeMs: 10 })
     expect((await operation.done).waitReason).toBe('stdin_read')
   })
 

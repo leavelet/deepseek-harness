@@ -30,6 +30,7 @@ export type {
   SubprocessStdio,
   SubprocessTerminalForeground,
   SubprocessTerminalHandle,
+  SubprocessTerminalInspectOptions,
   SubprocessTerminalSignal,
   SubprocessTerminalSpawnSpec,
 } from './types.ts'

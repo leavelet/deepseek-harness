@@ -43,6 +43,8 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
   internals: SpawnInternals = {}
   /** Test hook for platform process inspection; production resolves lazily on terminal spawn. */
   terminalInspector: ProcessInspector | undefined
+  /** Shared production inspector so concurrent terminal polls can reuse one bounded process snapshot. */
+  private defaultTerminalInspector: ProcessInspector | undefined
 
   constructor(ctx: Context) {
     super(ctx)
@@ -171,7 +173,7 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
       cwd: spec.cwd,
       env: childEnv(spec.env),
     }
-    const inspector = this.terminalInspector ?? createProcessInspector()
+    const inspector = this.terminalInspector ?? (this.defaultTerminalInspector ??= createProcessInspector())
     const terminal = nodePty.spawn(file, [...spec.argv.slice(1)], options)
     const handle = new LocalTerminalHandle(terminal, inspector, spec.graceMs)
     this.terminals.add(handle)

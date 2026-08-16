@@ -1936,6 +1936,11 @@
       "source": "packages/feedback/message-feedback/src/types.ts"
     },
     {
+      "doc": "docs/subsystems/subprocess.md",
+      "symbol": "SubprocessTerminalInspectOptions",
+      "source": "packages/subprocess/subprocess/src/types.ts"
+    },
+    {
       "doc": "docs/subsystems/compaction.md",
       "symbol": "CompactionPreparationRequest",
       "source": "packages/compaction/compaction/src/types.ts"
