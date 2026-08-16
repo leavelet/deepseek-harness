@@ -5,12 +5,13 @@
  */
 
 import type {
-  Agent,
   AgentCancelCause,
   AgentEventDispatch,
   AgentOptions,
   AgentStatus,
   CancelOptions,
+  ContextRunAgent,
+  ContextRunRequest,
   InboxTarget,
   PreStepDecision,
   RequestErrorAction,
@@ -61,7 +62,7 @@ function requestProposal(header: EpochHeader): LlmCallConfig {
 }
 
 /** Drives one session through turn and step boundaries. */
-export class ReactLoopAgent implements Agent {
+export class ReactLoopAgent implements ContextRunAgent {
   readonly inbox: Inbox
   private phase: Phase
   private activityDone: Promise<void> = Promise.resolve()
@@ -76,6 +77,8 @@ export class ReactLoopAgent implements Agent {
   /** Whether this loop instance has appended its initial/resume request anchor. */
   private requestHeaderLogged = false
   private readonly runtimeContext: RuntimeContextProjection
+  /** At most one durable no-message continuation waiting to own a turn. */
+  private readonly contextRuns: ContextRunRequest[] = []
 
   constructor(
     private loopCtx: Context,
@@ -89,6 +92,7 @@ export class ReactLoopAgent implements Agent {
       discarded: (message) => { this.dispatch.emit('agent/inbox/discarded', { message }) },
       claimed: (message, turn) => { this.dispatch.emit('agent/inbox/claimed', { message, turn }) },
     })
+    this.restoreContextRuns()
     let lastTurn = 0
     for (const event of session.readLog().reverseValuesOf(['turn/start'])) {
       lastTurn = event.data.turn
@@ -135,9 +139,32 @@ export class ReactLoopAgent implements Agent {
     this.send(input, 'next-step', false)
   }
 
+  runFromContext(request: ContextRunRequest): void {
+    if (this.phase.kind === 'running') {
+      throw new Error(`agent "${this.id}" cannot queue context-run work while a turn is active`)
+    }
+    if (this.contextRuns.length > 0) {
+      throw new Error(`agent "${this.id}" already has pending context-run work`)
+    }
+    if (!Number.isSafeInteger(request.generationSeq) || request.generationSeq < 0) {
+      throw new Error('context-run generationSeq must be a non-negative safe integer')
+    }
+    if (request.contextRunId.length === 0) throw new Error('context-run id must not be empty')
+    if (this.session.surface.generationSeq !== request.generationSeq) {
+      throw new Error(
+        `context-run generation ${String(request.generationSeq)} is not current `
+        + `(current ${String(this.session.surface.generationSeq)})`,
+      )
+    }
+    const event = this.session.append('agent/context-run/requested', request)
+    this.contextRuns.push(event.data)
+    this.wakeDriver()
+  }
+
   cancel(cause: AgentCancelCause, options: CancelOptions = {}): void {
     if (!options.keepInbox) {
       this.inbox.clear()
+      this.cancelPendingContextRuns()
       if (this.phase.kind !== 'idle') this.phase.wakeRequested = false
     }
     if (this.phase.kind !== 'idle') this.phase.abort.abort(cause)
@@ -159,7 +186,7 @@ export class ReactLoopAgent implements Agent {
         return await job(maintenance.abort.signal)
       } finally {
         this.setPhase({ kind: 'idle', lastTurn: maintenance.lastTurn })
-        if (maintenance.wakeRequested && this.inbox.hasPending) this.wakeDriver()
+        if (maintenance.wakeRequested && this.hasPendingWork) this.wakeDriver()
         done.resolve()
       }
     })()
@@ -221,7 +248,7 @@ export class ReactLoopAgent implements Agent {
       if (this.phase.kind === 'running') {
         const { turn, wakeRequested } = this.phase
         this.setPhase({ kind: 'idle', lastTurn: turn })
-        if (wakeRequested && this.inbox.hasPending) this.wakeDriver()
+        if (wakeRequested && this.hasPendingWork) this.wakeDriver()
       }
     }
   }
@@ -254,6 +281,8 @@ export class ReactLoopAgent implements Agent {
     const phase = this.phase
     const { signal } = phase.abort
     signal.throwIfAborted()
+    this.discardStaleContextRun()
+    if (this.contextRuns.length === 0 && !this.inbox.hasPending) return false
     const turn = phase.turn + 1
     try {
       this.session.append('turn/start', { turn })
@@ -261,8 +290,9 @@ export class ReactLoopAgent implements Agent {
       this.throwError(error)
     }
     phase.turn = turn
+    const contextRun = this.claimContextRun(turn)
     let turnEnds: TurnEndReason | null = null
-    let target: InboxTarget = 'next-turn'
+    let target: InboxTarget = contextRun === undefined ? 'next-turn' : 'next-step'
     try {
       while (true) {
         signal.throwIfAborted()
@@ -275,7 +305,7 @@ export class ReactLoopAgent implements Agent {
         if (turnEnds && decision.messages.length === 0) break
         // A removed waking message or an enter decision rewritten to empty
         // still owns the initial turn boundary, but it spends no model call.
-        if (phase.step === 0 && decision.messages.length === 0) {
+        if (phase.step === 0 && decision.messages.length === 0 && contextRun === undefined) {
           turnEnds = { kind: 'completed' }
           return false
         }
@@ -325,12 +355,83 @@ export class ReactLoopAgent implements Agent {
         this.throwError(error)
       }
     }
-    if (!this.inbox.hasPending) return false
+    if (!this.hasPendingWork) return false
     phase.abort = new AbortController()
     // A fresh controller makes a latch set on the old one stale: the live driver claims the queue itself.
     phase.wakeRequested = false
     phase.step = 0
     return true
+  }
+
+  /** Wake context-run work restored before this Agent was published. */
+  resumePendingContextRun(): void {
+    if (this.phase.kind === 'idle' && this.contextRuns.length > 0) this.wakeDriver()
+  }
+
+  private get hasPendingWork(): boolean {
+    return this.inbox.hasPending || this.contextRuns.length > 0
+  }
+
+  /** Settle a restored or maintenance-latched request before it opens an empty turn. */
+  private discardStaleContextRun(): void {
+    const request = this.contextRuns[0]
+    if (request === undefined || this.session.surface.generationSeq === request.generationSeq) return
+    this.contextRuns.shift()
+    this.session.append('agent/context-run/cancelled', {
+      contextRunId: request.contextRunId,
+      reason: 'stale-generation',
+    })
+  }
+
+  /** Restore the one unsettled context-run request from durable history. */
+  private restoreContextRuns(): void {
+    let pending: ContextRunRequest | undefined
+    for (const event of this.session.readLog().valuesOf([
+      'agent/context-run/requested',
+      'agent/context-run/claimed',
+      'agent/context-run/cancelled',
+    ])) {
+      if (event.type === 'agent/context-run/requested') {
+        if (pending !== undefined) {
+          throw new Error(`agent "${this.id}" restored overlapping context-run requests`)
+        }
+        pending = event.data
+        continue
+      }
+      if (pending?.contextRunId !== event.data.contextRunId) {
+        throw new Error(`agent "${this.id}" restored an unpaired ${event.type} event`)
+      }
+      pending = undefined
+    }
+    if (pending !== undefined) this.contextRuns.push(pending)
+  }
+
+  /** Claim pending work only while it still identifies the current generation. */
+  private claimContextRun(turn: number): ContextRunRequest | undefined {
+    const request = this.contextRuns.shift()
+    if (request === undefined) return
+    if (this.session.surface.generationSeq !== request.generationSeq) {
+      this.session.append('agent/context-run/cancelled', {
+        contextRunId: request.contextRunId,
+        reason: 'stale-generation',
+      })
+      return
+    }
+    this.session.append('agent/context-run/claimed', {
+      contextRunId: request.contextRunId,
+      turn,
+    })
+    return request
+  }
+
+  /** Cancel every unclaimed request before the active operation aborts. */
+  private cancelPendingContextRuns(): void {
+    for (const request of this.contextRuns.splice(0)) {
+      this.session.append('agent/context-run/cancelled', {
+        contextRunId: request.contextRunId,
+        reason: 'cancelled',
+      })
+    }
   }
 
   private async step(assembly: PromptAssembly): Promise<StepEndReason | null> {

@@ -11,7 +11,9 @@ import SessionStore, {
   SessionId,
   snapshotSessionEvent,
 } from '@deepseek-ai/dsh-session'
-import type { CreateSessionOptions, SessionEventType, SessionHeader, SessionSurface, StorageRecord, TodoItem } from '@deepseek-ai/dsh-session'
+import type {
+  CreateSessionOptions, SessionEventType, SessionHeader, SessionSurface, SessionSurfaceCut, StorageRecord, TodoItem,
+} from '@deepseek-ai/dsh-session'
 
 describe('Session', () => {
   it('exposes one stable readonly surface view', () => {
@@ -1089,6 +1091,51 @@ describe('Session', () => {
     expect(cut.at(2)).toBeUndefined()
     expect([...cut.values()]).toEqual([first, second])
     expect(session.readLog().length).toBe(3)
+  })
+
+  it('captures one immutable surface and matching log cut per revision', () => {
+    const session = Session.create(SessionId('surface-cut'))
+    session.append('turn/start', { turn: 1 })
+    const first = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const second = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'second' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const before = session.readSurface()
+    expectTypeOf(before).toEqualTypeOf<SessionSurfaceCut>()
+    expect(session.readSurface()).toBe(before)
+    expect(before.logRevision).toBe(3)
+    expect(before.log).toBe(session.readLog())
+    expect(before.replaceGeneration).toBe(0)
+    expect(before.generationSeq).toBeNull()
+    expect(before.nodes).toEqual([first.seq, second.seq])
+    expect(Object.isFrozen(before)).toBe(true)
+    expect(Object.isFrozen(before.nodes)).toBe(true)
+    expect(() => { (before.nodes as number[]).push(99) }).toThrow(TypeError)
+
+    session.append('todo/write', { todos: [] })
+    const afterLogOnly = session.readSurface()
+    expect(afterLogOnly).not.toBe(before)
+    expect(afterLogOnly.logRevision).toBe(4)
+    expect(afterLogOnly.nodes).toEqual(before.nodes)
+    expect(before.log.length).toBe(3)
+
+    const replacement = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'replacement' }],
+      source: { kind: 'plugin', plugin: 'surface-cut-test' },
+    }), {
+      surfaceOp: { op: 'replace', start: first.seq, end: first.seq },
+      sourceEventSeqs: [first.seq],
+    })
+    const afterReplace = session.readSurface()
+    expect(afterReplace.logRevision).toBe(5)
+    expect(afterReplace.replaceGeneration).toBe(1)
+    expect(afterReplace.generationSeq).toBe(replacement.seq)
+    expect(afterReplace.nodes).toEqual([replacement.seq, second.seq])
+    expect(before.nodes).toEqual([first.seq, second.seq])
+    expect(afterLogOnly.nodes).toEqual([first.seq, second.seq])
   })
 
   it('keeps a captured cut stable while its packed tail row extends', () => {

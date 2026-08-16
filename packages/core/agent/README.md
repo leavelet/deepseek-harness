@@ -74,9 +74,12 @@ The handle every plugin programs against:
 
 `running` describes a driver-wide drain interval, not proof that a turn is still open; it can cover turn close, the durability checkpoint, and consecutive queued turns. Only a caller that owns a complete interval may summarize it as a run result ([decision](../../../.agents/notes/implemented/architecture/2026-07-30-followup-enqueue-and-owned-runs.md)).
 
+`ContextRunAgent` is a narrow driver capability for starting a turn from an already committed replacement generation without another user message. `runFromContext(request)` requires an idle driver, the current `generationSeq`, and no pending context run. Its requested, claimed, and cancelled states are durable `agent/context-run/*` Session events; an unclaimed request restores after restart.
+
 ### Extension points
 
 - Agent creation: `AgentLoop.create()` is the concrete config-path implementation (in `dsh-agent-loop`), while programmatic consumers create/resume owned agents through `ctx.agents.create()` / `ctx.agents.resume()`. Replace the loop by implementing `Agent` and registering via `ctx.agents.register()`.
+- Context continuation: drivers that support same-Session history replacement implement `ContextRunAgent`; ordinary `Agent` implementations are not required to expose zero-message continuation.
 - Event listeners: all `agent/*` events are declared here — no dependency on the loop package needed.
 - Subagent delegation is not an `Agent` method; providers create or drive ordinary handles through the factory API, so delegation transports stay outside the core agent interface.
 
@@ -110,12 +113,26 @@ The package adds zero tokens itself; scoped contributions affect only that agent
 
 Prefix-stable while an agent's scoped registrations are unchanged. Setup or reload that changes prompt sections, tool definitions, or request listeners may invalidate reuse from the first affected request token.
 
+### Context-run continuation
+
+#### What the model sees
+
+A capable driver sends the ordinary assembled request from an already committed replacement generation. The context-run lifecycle contributes no user text and no extra prompt section.
+
+#### Token effect
+
+Zero synthetic tokens. The request pays for the current surface and ordinary request envelope exactly as any other step does.
+
+#### KV Cache effect
+
+The replacement producer determines invalidation. The context run itself preserves every still-reusable prefix and appends later model output normally.
+
 ## Known Limitations and Deferred Work
 
 - **Initiator scope is process-local** — workers, child processes, HTTP, durable queues, and restarts materialize any required identity explicitly.
 - **Ambient identity may outlive liveness** — consumers still check `agent.status`, cancellation, and the owning capability contract before lifecycle-sensitive work.
 - **Inter-agent channels beyond delegation** — shared state, streaming child output, and background/poll semantics remain outside the current synchronous `ctx.subagents` seam.
 - **`agent/session-start` cannot gate startup** — it remains a synchronous, veto-less notification; async composition that must finish before publication belongs in the factory's `setup(agentCtx)` transaction instead.
-- **`cancel()` clears the inbox by default** — it aborts the in-flight turn plus queued and steering work; `cancel(cause, { keepInbox: true })` aborts only the turn and preserves pending items. There is still no step-only abort that keeps the in-flight turn running ([stop API Agent Note](../../../.agents/notes/implemented/simplification/2026-06-20-public-agent-stop-api.md)).
+- **`cancel()` clears pending work by default** — it aborts the in-flight turn and cancels queued, steering, and unclaimed context-run work; `cancel(cause, { keepInbox: true })` aborts only the turn and preserves pending items. There is still no step-only abort that keeps the in-flight turn running ([stop API Agent Note](../../../.agents/notes/implemented/simplification/2026-06-20-public-agent-stop-api.md)).
 - **Each additional `UserMessage` carries exactly one `MessageSource`** — contributions from several plugins merged onto one tool call collapse under one source, so the message cannot name several producers.
 - **`SessionStartSource` reserves `'clear'`/`'compact'` with no emitter yet** — only `'startup'`/`'resume'` occur until the driving subsystems land (`TODO(compaction)`).

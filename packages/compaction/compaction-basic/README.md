@@ -15,7 +15,8 @@ This backend owns the compaction policy:
 - **Model-free pruning** — after pressure or canonical overflow qualifies, the optional [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.md) service rewrites oversized tool results before range selection. Compact-basic remeasures through `ctx.tokenMeter`, skips summarization when pressure becomes safe, and otherwise summarizes the pruned surface. Below-pressure step checks never prune.
 - **Retention** — compact the oldest whole surface units while preserving a recent tail and balanced tool-call/result cuts through the [`dsh-compaction` boundary helpers](../compaction/README.md#tool-pairing-boundaries). Turn boundaries do not protect old steps inside a runaway turn. An open indivisible tail declines until it closes. The optional pruner can repair an oversized closed tool unit when its text-bearing result is the removable bulk; indivisible non-tool units and non-prunable tool remainders remain out of scope.
 - **Convergence** — retry head-checkpoint compaction up to `compactionRetries`; reject a summary that does not shrink its source, and throw if retries cannot return below threshold.
-- **Summarization** — a direct `llm/stream` call uses the configured provider/model pair and cap, falling back to the latest logged request target and then the agent target, without running the loop-only `agent/request` extension point. The call replays the conversation's own system prompt, tools, and shadowed-region messages verbatim, including image references, and appends the compaction instruction as the final user message, so it reuses the provider's warm prefix cache instead of invalidating it. The selected adapter must resolve or explicitly reject those images. It sets `GenerateOptions.purpose` to `compaction`, which adapters may forward as request attribution (the DeepSeek adapter sends `x-deepseek-harness-compact: 1`) without touching the model-visible body. Only returned text enters the checkpoint, excluding reasoning and tool calls that would leak private reasoning or create an orphaned call; image output fails with `UNSUPPORTED_CONTENT` rather than disappearing.
+- **Summarization** — a direct `llm/stream` call uses the configured provider/model pair and cap, falling back to the latest logged request target and then the agent target, without running the loop-only `agent/request` extension point. Automatic and `/compact` calls replay the conversation prefix for cache reuse; reviewed middle ranges send a position-local canonical document so cost does not grow with unrelated retained history. Every call sets `GenerateOptions.purpose` to `compaction`. Only returned text enters the checkpoint; image output fails with `UNSUPPORTED_CONTENT`.
+- **Reviewed preparation** — selected balanced units form bounded map documents; oversized documents split without splitting the surface unit, bounded concurrent calls reduce them to one summary, and every completed call is returned for durable review. Commit revalidates membership, digest, token price, balance, and shrink before opening the standard bracket.
 - **Framing** — the replacement user message marks established checkpoint context with `<compacted-summary>` tags. The raw summary remains on the `compaction/summary` event, and later automatic cycles merge the prior checkpoint.
 - **Lifecycle** — all entry points share one bracket-first region transaction. It validates the range and live lock, appends `compaction/start` synchronously, prepares and awaits the summary, revalidates, appends `compaction/summary` plus the replacement, and makes exactly one closing attempt. Automatic and explicit-region calls require a numeric open-turn owner and whole-surface stability; the serial `agent/pre-step` listener checks pressure before request derivation, while canonical provider overflow enters through `agent/request-error` and authorizes retry only after durable surface progress. `compactNow()` reserves idle admission, uses `turn: null`, accepts append-only context outside its selected span, flushes every closed attempt, and releases admission in `finally`.
 - **Overflow recovery** — provider-confirmed overflow needs no capacity metadata: it bypasses normal pressure and retention, prunes, then attempts one maximal balanced head reduction while leaving the newest indivisible unit. Retry is authorized whenever `surface.replaceGeneration` advances, including when pruning lands before later summary work throws. No replacement, an exhausted target-specific cap, cancellation, or an unknown/noncanonical error preserves the original provider failure.
@@ -37,6 +38,8 @@ Every setting is optional. Top-level policy fields are defaults for every routed
 | `maxTokens` | no (default `8192`) | Provider generation cap for the summarization call; may include reasoning tokens. |
 | `compactionRetries` | no (default `1`) | Extra attempts after the first when pressure remains above threshold. |
 | `maxOverflowRetries` | no (default `1`) | Maximum retries after canonical context-window overflow; `0` disables recovery only. |
+| `preparationChunkTokens` | no (default `48000`) | Maximum estimated input tokens in one reviewed range map/reduce call; must exceed `maxTokens`. |
+| `preparationConcurrency` | no (default `2`) | Maximum concurrently active provider calls during reviewed range preparation. |
 | `modelPolicies` | no (default `[]`) | Exact `{ provider, model, ...partialPolicy }` overrides; matching uses both fields and does not depend on `listModels()`. |
 | `auto` | no (default `true`) | Register step-boundary pressure and overflow-recovery listeners. Set `false` for manual-only. |
 
@@ -91,7 +94,7 @@ After a successful step crosses the threshold, oversized tool results are first 
 ##### Conversation checkpoint preamble
 
 ```markdown
-This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.
+This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Later context wins if it conflicts with this checkpoint. Continue the task directly from the messages that follow, without acknowledging this checkpoint.
 ```
 
 #### Token effect
@@ -102,7 +105,7 @@ Model-free pruning can avoid the auxiliary call entirely; otherwise it reduces t
 
 Replacing rather than append-only. Each checkpoint invalidates reuse from the first replaced history token; the unchanged request prefix before that range remains reusable.
 
-### Auxiliary summarizer request
+### Automatic and `/compact` summarizer request
 
 #### What the model sees
 
@@ -154,6 +157,20 @@ This is a separate model call: the replayed conversation prefix plus the fixed i
 #### KV Cache effect
 
 The replayed system prompt, tools, and shadowed-region messages match the conversation's last routed request byte-for-byte, so the provider's warm prefix cache is reused up to the trailing instruction; only that instruction, and the summary output, is uncached. Routing the summarizer to a different provider/model, or compacting a non-head range, forgoes this reuse.
+
+### Reviewed range preparation request
+
+#### What the model sees
+
+Each map call receives one selected canonical context document and each reduce call receives partial summaries. The instruction says that the result replaces only this position, forbids inferring global current work, requires the seven sections `Outcomes`, `Decisions and Constraints`, `Artifacts and State Changes`, `Commands, Errors, and Results`, `Background Facts Still in Force`, `Open Threads Originating Here`, and `Literal Anchors`, and includes the optional preservation brief.
+
+#### Token effect
+
+The selected range is split under `preparationChunkTokens`; map and reduction calls each use the configured `maxTokens` output cap. Several calls may be needed, but unrelated Context is never included. Preparation adds no conversation message until commit.
+
+#### KV Cache effect
+
+Range calls are independent position-local requests and do not promise reuse of the conversation prefix. A later commit preserves the conversation prefix before the selected range and invalidates it from that position.
 
 ## Known Limitations and Deferred Work
 

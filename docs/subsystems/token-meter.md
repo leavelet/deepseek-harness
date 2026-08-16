@@ -6,11 +6,11 @@ English | [中文](token-meter.zh.md)
 
 Source: [`packages/llm/token-meter/src/types.ts`](../../packages/llm/token-meter/src/types.ts)
 
-## `TokenMeasurement`
+## Measurement types
 
 ```ts type-equiv
-/** Detached immutable request-pressure and surface snapshot at one consumed log revision. */
-interface TokenMeasurement {
+/** Request-pressure totals shared by complete and positional-range measurements. */
+interface TokenMeasurementTotals {
   /** Number of durable events consumed; equal to the next unread event seq. */
   readonly logRevision: number
   /** Provider or heuristic anchor used for this measurement. */
@@ -21,12 +21,28 @@ interface TokenMeasurement {
   readonly totalTokens: number
   /** Total heuristic tokens across the current surface. */
   readonly surfaceTokens: number
-  /** Current surface nodes in positional head-to-tail order. */
+}
+```
+
+```ts type-equiv
+/** Detached immutable request-pressure and complete surface snapshot. */
+interface TokenMeasurement extends TokenMeasurementTotals {
+  /** Every current surface node in positional head-to-tail order. */
   readonly nodes: readonly TokenSurfaceNode[]
 }
 ```
 
-`baseline.kind === 'usage'` means the latest successful provider call has the same canonical request envelope and its total is no lower than that call's full heuristic anchor. `estimated` means no reusable conservative usage anchor exists, so the service priced the complete envelope and surface with its fixed heuristic. A later successful request replaces the earlier anchor; signed `surfaceDeltaTokens` preserves growth and shrinkage relative to a matching anchor. `totalTokens` remains request-and-response pressure, while `surfaceTokens` is the surface-only heuristic total and equals the sum of the node prices.
+```ts type-equiv
+/** Detached totals plus one half-open positional slice of current surface nodes. */
+interface TokenRangeMeasurement extends TokenMeasurementTotals {
+  /** Current-surface position represented by `nodes[0]`. */
+  readonly rangeStart: number
+  /** Selected current surface nodes in positional order. */
+  readonly nodes: readonly TokenSurfaceNode[]
+}
+```
+
+`measure()` returns every positional node; `measureRange(from, to)` returns only the selected half-open slice while preserving the same totals and consumed revision. `baseline.kind === 'usage'` means the latest successful provider call has the same canonical request envelope and its total is no lower than that call's full heuristic anchor. `estimated` means no reusable conservative usage anchor exists, so the service priced the complete envelope and surface with its fixed heuristic. A later successful request replaces the earlier anchor; signed `surfaceDeltaTokens` preserves growth and shrinkage relative to a matching anchor. `totalTokens` remains request-and-response pressure, while `surfaceTokens` is the surface-only heuristic total and equals the sum of every current node price.
 
 ## `TokenSurfaceNode`
 
@@ -76,6 +92,16 @@ Replay owner for one service-wide estimator and isolated per-session folds.
 measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement
 
 /**
+ * Measure full request pressure while copying only one positional surface range.
+ * @param session - session to replay through its current durable tail.
+ * @param from - inclusive current-surface position.
+ * @param to - exclusive current-surface position.
+ * @param requestHeader - optional effective request envelope replacing the latest logged header.
+ * @returns detached totals plus the selected priced nodes.
+ */
+measureRange( session: Session, from: number, to: number, requestHeader?: EpochHeader, ): TokenRangeMeasurement
+
+/**
  * Heuristically price one model-visible message (instance face of the pure
  * `estimateMessage` export from `estimate.ts`).
  * @param message - message to price without mutation.
@@ -86,5 +112,5 @@ estimateMessage(message: Message): number
 
 Types: [EpochHeader](session.md) · [Message](llm-streaming.md) · [Session](session.md)
 
-Source: [`packages/llm/token-meter/src/index.ts:73`](../../packages/llm/token-meter/src/index.ts)
+Source: [`packages/llm/token-meter/src/index.ts:75`](../../packages/llm/token-meter/src/index.ts)
 <!-- END GENERATED cordis-surface -->

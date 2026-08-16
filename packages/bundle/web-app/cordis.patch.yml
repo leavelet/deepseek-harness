@@ -270,6 +270,10 @@
     - id: ui-user-questions
       name: '@deepseek-ai/dsh-client-ui-user-questions'
 
+    # Exact current model surface, range controls, and same-Session rewrite.
+    - id: ui-context
+      name: '@deepseek-ai/dsh-client-ui-context'
+
     - id: ui-trajectory
       name: '@deepseek-ai/dsh-client-ui-trajectory'
 
@@ -359,6 +363,9 @@
   disabled: true
 
 - id: command-compact
+  disabled: true
+
+- id: tool-session-context
   disabled: true
 
 - id: tool-result-pruner

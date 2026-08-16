@@ -15,13 +15,15 @@ import type {} from '@deepseek-ai/dsh-session-projection'
 import type {
   TokenMeasurement,
   TokenMeasurementBaseline,
+  TokenMeasurementTotals,
   TokenMeterConfig,
+  TokenRangeMeasurement,
   TokenSurfaceNode,
 } from './types.ts'
 import { contextBreakdownProjectionDefinition } from './breakdown-projection.ts'
 import { contextPressureProjectionDefinition, tokenUsageProjectionDefinition } from './usage-projection.ts'
 import { estimateContent, estimateHeader, estimateMessage, ROLE_OVERHEAD } from './estimate.ts'
-import { foldSurfaceTokens } from './surface-fold.ts'
+import { planSurfaceTokens } from './surface-fold.ts'
 
 export type * from './types.ts'
 
@@ -124,6 +126,44 @@ export class TokenMeter extends Service {
    */
   measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement {
     const state = this._sync(session)
+    return deepFreeze(structuredClone({
+      ...this._totals(session, state, requestHeader),
+      nodes: state.surface,
+    }))
+  }
+
+  /**
+   * Measure full request pressure while copying only one positional surface range.
+   * @param session - session to replay through its current durable tail.
+   * @param from - inclusive current-surface position.
+   * @param to - exclusive current-surface position.
+   * @param requestHeader - optional effective request envelope replacing the latest logged header.
+   * @returns detached totals plus the selected priced nodes.
+   */
+  measureRange(
+    session: Session,
+    from: number,
+    to: number,
+    requestHeader?: EpochHeader,
+  ): TokenRangeMeasurement {
+    const state = this._sync(session)
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)
+      || from < 0 || to < from || to > state.surface.length) {
+      throw new RangeError(`token meter range ${String(from)}-${String(to)} is outside 0-${state.surface.length}`)
+    }
+    return deepFreeze(structuredClone({
+      ...this._totals(session, state, requestHeader),
+      rangeStart: from,
+      nodes: state.surface.slice(from, to),
+    }))
+  }
+
+  /** Resolve request-pressure totals without copying positional surface nodes. */
+  private _totals(
+    session: Session,
+    state: ReplayState,
+    requestHeader?: EpochHeader,
+  ): TokenMeasurementTotals {
     const header = requestHeader === undefined
       ? state.header
       : canonicalHeader(requestHeader)
@@ -145,14 +185,13 @@ export class TokenMeter extends Service {
       surfaceDeltaTokens = 0
     }
 
-    return deepFreeze(structuredClone({
+    return {
       logRevision: session.seq,
       baseline,
       surfaceDeltaTokens,
       totalTokens: Math.max(0, baseline.tokens + surfaceDeltaTokens),
       surfaceTokens: state.surfaceTokens,
-      nodes: state.surface,
-    }))
+    }
   }
 
   /**
@@ -205,7 +244,7 @@ export class TokenMeter extends Service {
     }
 
     const surface = isSurfaceEvent(event)
-      ? foldSurfaceTokens(state.surface, event)
+      ? planSurfaceTokens(state.surface, event)
       : undefined
 
     if (event.type === 'assistant/message') {
@@ -253,7 +292,7 @@ export class TokenMeter extends Service {
     state.header = nextHeader
     state.stepStart = nextStepStart
     if (surface !== undefined) {
-      state.surface = surface.nodes
+      surface.apply(state.surface)
       state.surfaceTokens += surface.deltaTokens
     }
     state.anchor = nextAnchor

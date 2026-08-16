@@ -168,6 +168,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * above the card belongs in `conversation.input.dock`.
      */
     'conversation.composer.dock': { kind: 'list'; scope: 'session'; owner: InputZone }
+    /** Optional action row at the bottom of the Context occupancy popover. */
+    'conversation.context-meter.action': { kind: 'single'; scope: 'session'; owner: ContextMeterActionOwnerProps }
     /**
      * The left end of the tool row INSIDE the composer card, after the
      * resident chrome (access mode, plan, attach) — the seat for a small
@@ -541,10 +543,16 @@ export interface InputControlOwnerProps {
   locked: boolean
 }
 
+/** Owner currency for an optional Context occupancy popover action. */
+export interface ContextMeterActionOwnerProps {
+  /** Close the popover after the action changes the active conversation view. */
+  close: () => void
+}
+
 /** Full composer-bar props: standard kit & owner share & control-seat render share & injected share (hooks bound) & locale seat. */
 export type ComposerBarProps =
   PropsRuntime<'conversation.composer.bar'>
-  & PropsRenderSlots<'conversation.input.plan' | 'conversation.input.model'>
+  & PropsRenderSlots<'conversation.input.plan' | 'conversation.input.model' | 'conversation.context-meter.action'>
   & InjectFace<ComposerBarInjected>
   & PropsLocale<'conversation'>
 

@@ -49,6 +49,9 @@
       "path": "../../settings/settings"
     },
     {
+      "path": "../../session/session-context"
+    },
+    {
       "path": "../../typert/protocol"
     }
   ]

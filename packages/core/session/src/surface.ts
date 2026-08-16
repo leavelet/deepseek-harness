@@ -131,6 +131,8 @@ export interface SurfaceFoldResult {
   nodes: number[]
   /** Replacement operations in event order. */
   replacements: SurfaceFoldReplacement[]
+  /** Seq of the replacement that created the current surface generation, or null for the initial generation. */
+  generationSeq: number | null
 }
 
 /** Readonly live projection of the message-producing session events. */
@@ -139,12 +141,15 @@ export interface SessionSurface {
   readonly nodes: readonly number[]
   /** Monotonic count of committed positional replacements. */
   readonly replaceGeneration: number
+  /** Seq of the replacement that created the current generation, or null before the first replacement. */
+  readonly generationSeq: number | null
 }
 
 /** Mutable state shared by complete and incremental folds. */
 interface SurfaceFoldState {
   nodes: number[]
   replaceGeneration: number
+  generationSeq: number | null
 }
 
 /** Random-access logical event window consumed by the incremental surface fold. */
@@ -167,7 +172,7 @@ type SurfacePlan =
 
 /** Create an empty surface fold state. */
 function createFoldState(): SurfaceFoldState {
-  return { nodes: [], replaceGeneration: 0 }
+  return { nodes: [], replaceGeneration: 0, generationSeq: null }
 }
 
 /** Whether a runtime value is a non-negative safe event sequence. */
@@ -374,6 +379,7 @@ function applySurfacePlan(
   } else if (plan?.kind === 'replace') {
     state.nodes.splice(plan.startIdx, plan.endIdx - plan.startIdx + 1, plan.seq)
     state.replaceGeneration += 1
+    state.generationSeq = plan.seq
   }
   if (plan?.kind !== 'replace') return
   return {
@@ -397,7 +403,7 @@ export function foldSurface(events: readonly SessionEvent[]): SurfaceFoldResult 
     const replacement = applySurfaceEvent(state, event, index, events, 0)
     if (replacement !== undefined) replacements.push(replacement)
   }
-  return { nodes: [...state.nodes], replacements }
+  return { nodes: [...state.nodes], replacements, generationSeq: state.generationSeq }
 }
 
 /** Incremental ordered surface view and append-boundary validator. */
@@ -480,6 +486,12 @@ export class SurfaceManager implements SessionSurface {
   get replaceGeneration(): number {
     if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
     return this._state.replaceGeneration
+  }
+
+  /** Seq of the replacement that created the current generation. */
+  get generationSeq(): number | null {
+    if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
+    return this._state.generationSeq
   }
 
   /** Surface event sequences in model-visible order. */

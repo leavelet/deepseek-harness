@@ -531,6 +531,23 @@ export interface SessionLogCut {
 }
 
 /**
+ * Immutable current-surface snapshot captured with the exact Session log prefix
+ * that produced it. Later appends do not extend the log reader or node list.
+ */
+export interface SessionSurfaceCut {
+  /** Stable logical log prefix containing every referenced surface node. */
+  readonly log: SessionLogCut
+  /** Number of logical events visible through {@link log}. */
+  readonly logRevision: number
+  /** Surface replacement generation at capture time. */
+  readonly replaceGeneration: number
+  /** Seq of the replacement that created this generation, or null for the initial generation. */
+  readonly generationSeq: number | null
+  /** Current surface event sequences in model-visible positional order. */
+  readonly nodes: readonly number[]
+}
+
+/**
  * Capture an expanded immutable event array behind the {@link SessionLogCut}
  * read interface. This is the adapter for persistence implementations whose
  * native representation is already one event per element; packed Session logs
@@ -994,6 +1011,9 @@ export class Session {
   /** Cached O(1) cut of the current log end. */
   private logCut: SessionLogCut | undefined
 
+  /** Cached immutable surface snapshot for the current log revision. */
+  private surfaceCut: SessionSurfaceCut | undefined
+
   /**
    * Capture the current log end without materializing an event array.
    * @returns an immutable point/range reader that does not grow after append.
@@ -1001,6 +1021,26 @@ export class Session {
   readLog(): SessionLogCut {
     this.logCut ??= new PackedSessionLogCut(this.log, this.log.length)
     return this.logCut
+  }
+
+  /**
+   * Capture the current model-visible surface and the exact immutable log cut
+   * that contains it. Capturing copies only the surface seq list, not the
+   * logical event log, and repeated reads reuse one snapshot until append.
+   * @returns a stable surface and log snapshot that does not grow later.
+   */
+  readSurface(): SessionSurfaceCut {
+    if (this.surfaceCut !== undefined) return this.surfaceCut
+    const log = this.readLog()
+    const nodes = Object.freeze([...this.surfaceManager.nodes])
+    this.surfaceCut = Object.freeze({
+      log,
+      logRevision: log.length,
+      replaceGeneration: this.surfaceManager.replaceGeneration,
+      generationSeq: this.surfaceManager.generationSeq,
+      nodes,
+    })
+    return this.surfaceCut
   }
 
   /**
@@ -1097,6 +1137,7 @@ export class Session {
       this.surfaceManager.commitNext(event as SessionEvent)
       this.eventsSnapshot = undefined
       this.logCut = undefined
+      this.surfaceCut = undefined
       if (callbacks !== undefined && entry !== undefined) {
         invokeContainedSessionObservers(entry.emitCtx, 'session/event', entry.id, callbackArgs, callbacks)
       }

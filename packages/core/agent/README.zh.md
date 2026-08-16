@@ -74,9 +74,12 @@ inbox 的实时通知刻意采用逐消息的最小载荷：`agent/inbox/inserte
 
 `running` 描述驱动器范围的 drain 区间，而不是轮次仍打开的证明；它可以覆盖轮次关闭、持久性检查点和连续的排队轮次。只有拥有完整区间的调用方才能将其概括为一次运行的结果（[决策](../../../.agents/notes/implemented/architecture/2026-07-30-followup-enqueue-and-owned-runs.md)）。
 
+`ContextRunAgent` 是一项收窄的驱动能力，用于从已提交替换代际启动一个不含新用户消息的轮次。`runFromContext(request)` 要求驱动空闲、`generationSeq` 指向当前代际，并且没有待处理 context run。requested、claimed 与 cancelled 状态都是持久的 `agent/context-run/*` Session 事件；尚未认领的请求会在重启后恢复。
+
 ### 扩展点
 
 - Agent 创建：`AgentLoop.create()` 是具体配置路径实现（位于 `dsh-agent-loop`），程序化消费方则通过 `ctx.agents.create()`/`ctx.agents.resume()` 创建或恢复有所有权的 agent。替换循环时，应实现 `Agent` 并通过 `ctx.agents.register()` 注册。
+- 上下文继续：支持同 Session 历史替换的驱动实现 `ContextRunAgent`；普通 `Agent` 实现不需要暴露零消息继续能力。
 - 事件监听器：全部 `agent/*` 事件都在此处声明，不需要依赖循环包。
 - subagent 委派不是 `Agent` 方法；提供方通过工厂 API 创建或驱动普通 handle，因此委派传输留在核心 agent 接口之外。
 
@@ -110,12 +113,26 @@ inbox 的实时通知刻意采用逐消息的最小载荷：`agent/inbox/inserte
 
 只要 agent 的作用域注册不变，前缀就保持稳定。改变提示词段、工具定义或请求监听器的 setup 或 reload，可能从第一个受影响的请求 token 起使复用失效。
 
+### Context-run 继续
+
+#### 模型看到什么
+
+具备该能力的驱动会从已提交替换代际发送普通组装请求。Context-run 生命周期不贡献用户文字或额外提示词章节。
+
+#### Token 影响
+
+合成 token 为零。该请求与普通步骤一样，只支付当前表层与普通请求 envelope 成本。
+
+#### KV Cache 影响
+
+替换生产方决定失效位置。Context run 本身会保留仍可复用的全部前缀，之后模型输出正常追加。
+
 ## 已知限制与暂缓事项
 
 - **发起方作用域只存在于进程内**：worker、子进程、HTTP、持久队列和重启必须显式传递所需身份。
 - **环境身份可能比存活状态更久**：消费方在生命周期敏感工作前，仍要检查 `agent.status`、取消状态和所属能力约定。
 - **委派以外的 agent 间通道**：共享状态、流式子输出和后台／轮询语义仍在当前同步 `ctx.subagents` seam 之外。
 - **`agent/session-start` 不能为启动设置门禁**：它仍是同步且不可 veto 的通知；必须在发布前完成的异步组合属于工厂的 `setup(agentCtx)` 事务。
-- **`cancel()` 默认清空 inbox**：它会中止正在处理的轮次以及排队和 steering 工作；`cancel(cause, { keepInbox: true })` 只中止轮次并保留待处理项。仍不存在只中止步骤、同时让正在处理的轮次继续运行的操作（[停止 API Agent Note](../../../.agents/notes/implemented/simplification/2026-06-20-public-agent-stop-api.md)）。
+- **`cancel()` 默认清空待处理工作**：它会中止正在处理的轮次，并取消排队、steering 和尚未认领的 context-run 工作；`cancel(cause, { keepInbox: true })` 只中止轮次并保留待处理项。仍不存在只中止步骤、同时让正在处理的轮次继续运行的操作（[停止 API Agent Note](../../../.agents/notes/implemented/simplification/2026-06-20-public-agent-stop-api.md)）。
 - **每条附加 `UserMessage` 恰好携带一个 `MessageSource`**：多个插件合并到一次工具调用上的贡献会归入同一来源，因此该消息无法列出多个生产者。
 - **`SessionStartSource` 预留 `'clear'`/`'compact'`，但还没有发出方**：在驱动子系统落地前，只会出现 `'startup'`/`'resume'`（`TODO(compaction)`）。

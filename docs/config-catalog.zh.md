@@ -500,6 +500,10 @@ export interface CompactionPolicyConfig {
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /** Maximum estimated input tokens in one range-preparation map/reduce call. Defaults to `48000`. */
+  preparationChunkTokens?: number
+  /** Maximum concurrent range-preparation provider calls. Defaults to `2`. */
+  preparationConcurrency?: number
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -511,7 +515,7 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
 }
 ```
 
-来源：[`packages/compaction/compaction-basic/src/types.ts:38`](../packages/compaction/compaction-basic/src/types.ts)
+来源：[`packages/compaction/compaction-basic/src/types.ts:42`](../packages/compaction/compaction-basic/src/types.ts)
 
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
 
@@ -1546,6 +1550,36 @@ export interface JsonRpcConfig {
 
 来源：[`packages/sdk/server/src/index.ts:29`](../packages/sdk/server/src/index.ts)
 
+<a id="deepseek-aidsh-session-context"></a>
+
+## `@deepseek-ai/dsh-session-context`
+
+需要：`sessions` · `tokenMeter` · `compactions`
+
+```ts config-catalog
+/** Session-context service configuration. */
+export interface SessionContextConfig {
+  /** Maximum grapheme clusters in one unit preview. */
+  previewChars?: number
+  /** Maximum Context units returned in one inspection page. */
+  maxUnitsPerPage?: number
+  /** Maximum preparations returned with one Context snapshot. */
+  maxPreparations?: number
+  /** Maximum grapheme clusters in a preservation brief. */
+  maxPreservationBriefChars?: number
+  /** Maximum complete wire bytes in one checkpoint-original page. */
+  maxHistoryPageBytes?: number
+  /** Maximum literal-search input bytes scanned in one request. */
+  maxHistorySearchBytes?: number
+  /** Maximum matches returned in one literal-search page. */
+  maxHistorySearchResults?: number
+  /** Maximum grapheme clusters in one literal query. */
+  maxHistorySearchQueryChars?: number
+}
+```
+
+来源：[`packages/session/session-context/src/types.ts:13`](../packages/session/session-context/src/types.ts)
+
 <a id="deepseek-aidsh-session-persistence-jsonl"></a>
 
 ## `@deepseek-ai/dsh-session-persistence-jsonl`
@@ -2539,6 +2573,28 @@ export interface Config {
 
 来源：[`packages/workflow/tool-ralph/src/index.ts:23`](../packages/workflow/tool-ralph/src/index.ts)
 
+<a id="deepseek-aidsh-tool-session-context"></a>
+
+## `@deepseek-ai/dsh-tool-session-context`
+
+需要：`tools` · `systemPrompt` · `sessionContext`
+
+```ts config-catalog
+/** Deployment bounds for model-facing Context reads. */
+export interface Config {
+  /** Maximum units returned by one model-facing context inspection. */
+  maxUnits?: number
+  /** Maximum complete JSON bytes returned by one model-facing history page. */
+  historyBytes?: number
+  /** Maximum original-message bytes scanned by one model-facing literal search. */
+  searchBytes?: number
+  /** Maximum matches returned by one model-facing literal search. */
+  searchResults?: number
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts:20`](../packages/session/tool-session-context/src/index.ts)
+
 <a id="deepseek-aidsh-tool-session-query"></a>
 
 ## `@deepseek-ai/dsh-tool-session-query`
@@ -3035,6 +3091,7 @@ export interface Config {
 - `@deepseek-ai/dsh-client-runtime`（[`packages/client/runtime/src/index.ts`](../packages/client/runtime/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-agent-preset`（[`packages/client/ui-agent-preset/src/index.ts`](../packages/client/ui-agent-preset/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-commands`（[`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts)）
+- `@deepseek-ai/dsh-client-ui-context`（[`packages/client/ui-context/src/index.ts`](../packages/client/ui-context/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-conversation`（[`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-cordis`（[`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts)）
 - `@deepseek-ai/dsh-client-ui-deliverables` — 需要 `systemPrompt`（[`packages/client/ui-deliverables/src/index.ts`](../packages/client/ui-deliverables/src/index.ts)）

@@ -8,13 +8,15 @@ Source: [`packages/compaction/compaction/src/types.ts`](../../packages/compactio
 
 ## The `compaction/*` session events
 
-Compaction extends [`SessionEventMap`](session.md) with three event types via declaration merging. All three are **log-only** — they record the lock, summary, selected range, shadowed event seqs, token count, and model call without joining the surface. `SurfaceEventType` is deliberately NOT extended (only message-producing events reach the model), so the summary itself rides on a separate `user/message` with `surfaceOp: { op: 'replace', start, end }` — the only surface mutation performed by summary compaction. The [Agent Note](../../.agents/notes/implemented/feature/2026-06-18-compaction-capability-seam.md) owns the rationale for reusing `user/message`.
+Compaction extends [`SessionEventMap`](session.md) with lock, summary, pruning, and reviewed-preparation event types via declaration merging. Every `compaction/*` record is **log-only**: `SurfaceEventType` is deliberately not extended, so a successful summary still enters the model surface through a separate replacement `user/message`. The [Agent Note](../../.agents/notes/implemented/feature/2026-06-18-compaction-capability-seam.md) owns the rationale for reusing `user/message`.
 
-| Event | Payload | Role |
-|---|---|---|
-| `compaction/start` | `{ turn }` | acquires the log-recorded lock; a number identifies the open automatic turn, while `null` identifies a standalone manual attempt |
-| `compaction/summary` | `{ summary, rawOutput?, llmStreamCall?, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage? }` | the safe summary projection, optional complete provider output and usage, an `llmStreamCall: true` marker when producing the result consumed exactly one call through this context's `ctx.llm.stream()` (which requires complete `rawOutput`), the shadowed surface-boundary pair (`start`/`end` seqs — a position span, not a numeric interval), the shadowed seqs in surface order, the estimated token count, and the summarize call's envelope (`provider`, `model`, plus its generation cap when one applied) — logged so the one-shot request is reconstructable from log + code (the reconstructability Agent Note); unmarked `rawOutput` does not identify the call path |
-| `compaction/end` | `{ turn, error? }` | releases the lock with the same numeric-or-null owner (`error` records an unsuccessful attempt) |
+| Event family | Role |
+|---|---|
+| `compaction/start`, `compaction/summary`, `compaction/end` | Standard lock bracket, safe summary and call envelope, exact shadowed membership and price, and successful or failed close. Optional `preparationId` correlates a reviewed commit. |
+| `compaction/prune` | Shadow price immediately preceding one model-free tool-result replacement. |
+| `compaction/preparation/requested` | Stable selected-span endpoints, membership, digest, token price, unit count, and optional preservation brief. |
+| `compaction/preparation/call` | One completed map or reduce provider call with its summary, route, usage, and source chunk indexes. |
+| `compaction/preparation/ready`, `edited`, `failed`, `discarded` | Generated chunk plan and summary, latest review edit, terminal preparation failure, or review discard. |
 
 The lock brackets the **whole** operation: `compaction/start` is appended first, then summarization, the `compaction/summary` record, and the `user/message` replacement all land, and only then `compaction/end`. Releasing the lock last turns a crash mid-operation into a detectable orphaned lock (a `compaction/start` with no matching `compaction/end`) rather than a `compaction/end` that falsely claims compaction finished.
 
@@ -57,6 +59,65 @@ interface CompactionResult {
 }
 ```
 
+## Reviewed preparation types
+
+```ts type-equiv
+/** Stable selected-span facts recorded before range summarization starts. */
+interface CompactionPreparationRequest {
+  preparationId: CompactionPreparationId
+  start: number
+  end: number
+  shadowedSeqs: number[]
+  shadowedDigest: string
+  shadowedTokenCount: number
+  unitCount: number
+  preservationBrief?: string
+}
+```
+
+```ts type-equiv
+/** One deterministic map input or reducer input in a range preparation. */
+interface CompactionPreparationChunk {
+  index: number
+  stage: 'map' | 'reduce'
+  startSeq: number
+  endSeq: number
+  part: number
+  parts: number
+  estimatedTokens: number
+  inputDigest: string
+}
+```
+
+```ts type-equiv
+/** One completed summarizer call, recorded independently of its completion order. */
+type CompactionPreparationCall = {
+  index: number
+  stage: 'map' | 'reduce'
+  chunkIndexes: number[]
+  summary: ContentBlock[]
+  provider: string
+  model: string
+  maxTokens?: number
+  usage?: TokenUsage
+} & (
+  | { rawOutput: ContentBlock[]; llmStreamCall: true }
+  | { rawOutput?: ContentBlock[]; llmStreamCall?: never }
+)
+```
+
+```ts type-equiv
+/** Complete generated preparation ready for review or a revalidated commit. */
+interface CompactionPreparation {
+  request: CompactionPreparationRequest
+  chunks: CompactionPreparationChunk[]
+  calls: CompactionPreparationCall[]
+  summary: ContentBlock[]
+}
+```
+
+Preparation is durable review state, not a surface mutation. The caller records `requested` before provider work, records each `call`, then records `ready`; edits replace only the review candidate. Commit revalidates the request and uses the ordinary bracket.
+
 ## The service
 
 Automatic callers state why policy is running; implementations may treat confirmed overflow more aggressively than ordinary pressure.
@@ -66,7 +127,9 @@ Automatic callers state why policy is running; implementations may treat confirm
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` exposes `compactIfNeeded(agent, trigger, signal)` for automatic `pressure` or `context-overflow` policy, `compactNow(agent, signal)` for one useful idle-session reduction even below pressure, and `compactRegion(...)` for an explicit inclusive surface range. `compactNow()` runs as agent maintenance between turns, returns `null` without writing when no useful range exists, records a standalone `turn: null` bracket before summarization, and flushes a closed attempt before later queued prompts may derive from the new surface. Every backend creates its replacement `user/message` source with `compactCheckpointSource(compactionId, sourceCommandId?)`; client and wire consumers import that constructor, `CompactionCheckpointSource`, and `isCompactCheckpointSource()` from the cordis-free `@deepseek-ai/dsh-compaction/checkpoint` subpath, while the package root re-exports them for host consumers. The required transaction identity correlates the replacement checkpoint, while the predicate keeps recognition independent of any one backend. Implementations must forward the supplied signal to summarization. The seam owns no pricing API: the singleton [`ctx.tokenMeter`](token-meter.md) directly owns estimation and replay, while `dsh-compaction-basic` owns retention, event sequencing, routed summarization calls, and their configuration.
+`CompactionEngine` exposes automatic `compactIfNeeded`, idle `compactNow`, explicit `compactRegion`, read-only `prepareRegion`, and revalidated `commitPrepared`. `compactNow()` runs as agent maintenance between turns and writes a standalone `turn: null` bracket. `commitPrepared()` accepts either idle admission or the caller's already-open turn. Every backend creates replacement message sources with `compactCheckpointSource()`. Implementations forward cancellation to provider work. The seam owns no pricing API: [`ctx.tokenMeter`](token-meter.md) owns estimation and positional ranges, while `dsh-compaction-basic` owns retention, event sequencing, map/reduce summarization, and configuration.
+
+Providers register with `ctx.compactions`; `CompactionDirectory.resolve(agent)` selects the exact Agent-scoped provider and otherwise uses a process fallback. This lets Session Context commit through the provider mounted by the Agent preset instead of assuming one root implementation.
 
 Expected manual failures use `ManualCompactionErrorCode`:
 
@@ -188,11 +251,63 @@ abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sour
  * @returns the appended event seqs, summary, replaced range, and token accounting.
  */
 abstract compactRegion( start: number, end: number, agent: CompactionAgentContext, signal?: AbortSignal, ): Promise<CompactionResult>
+
+/**
+ * Summarize one stable selected range without changing the Session surface.
+ * The caller records the request before invoking this method and durably
+ * records every progress item before review begins.
+ * @param request - exact selected span, pricing, digest, and optional preservation brief.
+ * @param agent - Agent whose scoped provider and Session own the preparation.
+ * @param signal - cancellation forwarded to every provider call.
+ * @param onProgress - called after each successful map or reduction call.
+ * @returns deterministic chunks, every call result, and the final generated summary.
+ */
+abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>
+
+/**
+ * Commit one reviewed preparation through short idle maintenance.
+ * Implementations revalidate exact selected membership, digest, balance,
+ * token price, and summary shrink before appending the standard bracket.
+ * @param preparation - generated preparation and provider-call facts.
+ * @param summary - reviewed final summary blocks.
+ * @param source - whether generated output or a human/model edit is committed.
+ * @param admission - idle human maintenance or the caller's already-open model turn.
+ * @param agent - idle Agent whose Session is mutated.
+ * @param signal - cancellation for admission and persistence work.
+ * @returns the committed standard compaction result.
+ */
+abstract commitPrepared( preparation: CompactionPreparation, summary: readonly import('@deepseek-ai/dsh-llm').ContentBlock[], source: 'generated' | 'human' | 'model', admission: 'idle' | 'current-turn', agent: ManualCompactAgentContext, signal: AbortSignal, ): Promise<CompactionResult>
 ```
 
-Types: [CommandId](commands.md)
+Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:96`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:109`](../../packages/compaction/compaction/src/index.ts)
+
+<a id="ctxcompactions--compactiondirectory"></a>
+
+### `ctx.compactions` — `CompactionDirectory`
+
+Global fallback plus per-Agent providers contributed by isolated presets.
+
+```ts cordis-catalog
+/**
+ * Register one provider for an isolated Agent or as the process fallback.
+ * @param provider - compaction implementation contributed by one composition.
+ * @param agent - owning Agent when the provider lives in an Agent preset.
+ * @returns disposer removing only this exact registration.
+ */
+register(provider: CompactionEngine, agent?: CompactionAgentContext): () => void
+
+/**
+ * Resolve the provider selected by one Agent's composition.
+ * @param agent - target Agent.
+ * @returns the Agent provider, otherwise the global fallback.
+ * @throws when neither composition supplied a provider.
+ */
+resolve(agent: CompactionAgentContext): CompactionEngine
+```
+
+Source: [`packages/compaction/compaction/src/directory.ts:13`](../../packages/compaction/compaction/src/directory.ts)
 
 <a id="ctxtoolresultpruner--toolresultpruner"></a>
 

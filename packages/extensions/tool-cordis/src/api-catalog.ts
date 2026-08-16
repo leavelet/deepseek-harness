@@ -494,6 +494,38 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the appended event seqs, summary, replaced range, and token accounting.',
         throws: ['when compaction is active or the range is missing, reversed, or unbalanced.'],
       },
+      {
+        signature: 'abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>',
+        description: 'Summarize one stable selected range without changing the Session surface. The caller records the request before invoking this method and durably records every progress item before review begins.',
+        parameters: [{ name: 'request', description: 'exact selected span, pricing, digest, and optional preservation brief.' }, { name: 'agent', description: 'Agent whose scoped provider and Session own the preparation.' }, { name: 'signal', description: 'cancellation forwarded to every provider call.' }, { name: 'onProgress', description: 'called after each successful map or reduction call.' }],
+        returns: 'deterministic chunks, every call result, and the final generated summary.',
+      },
+      {
+        signature: 'abstract commitPrepared( preparation: CompactionPreparation, summary: readonly import(\'@deepseek-ai/dsh-llm\').ContentBlock[], source: \'generated\' | \'human\' | \'model\', admission: \'idle\' | \'current-turn\', agent: ManualCompactAgentContext, signal: AbortSignal, ): Promise<CompactionResult>',
+        description: 'Commit one reviewed preparation through short idle maintenance. Implementations revalidate exact selected membership, digest, balance, token price, and summary shrink before appending the standard bracket.',
+        parameters: [{ name: 'preparation', description: 'generated preparation and provider-call facts.' }, { name: 'summary', description: 'reviewed final summary blocks.' }, { name: 'source', description: 'whether generated output or a human/model edit is committed.' }, { name: 'admission', description: 'idle human maintenance or the caller\'s already-open model turn.' }, { name: 'agent', description: 'idle Agent whose Session is mutated.' }, { name: 'signal', description: 'cancellation for admission and persistence work.' }],
+        returns: 'the committed standard compaction result.',
+      },
+    ],
+  },
+  {
+    key: 'compactions',
+    summary: 'Global fallback plus per-Agent providers contributed by isolated presets.',
+    description: 'Global fallback plus per-Agent providers contributed by isolated presets.',
+    methods: [
+      {
+        signature: 'register(provider: CompactionEngine, agent?: CompactionAgentContext): () => void',
+        description: 'Register one provider for an isolated Agent or as the process fallback.',
+        parameters: [{ name: 'provider', description: 'compaction implementation contributed by one composition.' }, { name: 'agent', description: 'owning Agent when the provider lives in an Agent preset.' }],
+        returns: 'disposer removing only this exact registration.',
+      },
+      {
+        signature: 'resolve(agent: CompactionAgentContext): CompactionEngine',
+        description: 'Resolve the provider selected by one Agent\'s composition.',
+        parameters: [{ name: 'agent', description: 'target Agent.' }],
+        returns: 'the Agent provider, otherwise the global fallback.',
+        throws: ['when neither composition supplied a provider.'],
+      },
     ],
   },
   {
@@ -1002,6 +1034,82 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Read the session override without applying the deployment default.',
         parameters: [{ name: 'session', description: 'session whose log supplies the override.' }],
         returns: 'the last logged mode, or `undefined` without one.',
+      },
+    ],
+  },
+  {
+    key: 'sessionContext',
+    summary: 'Current model-context inspection and rewrite service.',
+    description: 'Current model-context inspection and rewrite service.',
+    methods: [
+      {
+        signature: '@Remote(\'inspect\') async inspect( agent: Agent, request: ContextInspectRequest, signal: AbortSignal, ): Promise<ContextSnapshot>',
+        description: 'Return a bounded page from one immutable capture of the current durable model context.',
+        parameters: [{ name: 'agent', description: 'live Agent whose Session is inspected.' }, { name: 'request', description: 'tail-first unit page bounds, capped by service configuration.' }, { name: 'signal', description: 'cancellation for cooperative unit construction.' }],
+        returns: 'token totals, current units, and recent durable preparations from the same capture.',
+        throws: ['when cancelled, page bounds are invalid, or Session and token-meter captures disagree.'],
+      },
+      {
+        signature: '@Remote(\'readUnit\') readUnit(agent: Agent, unitId: ContextUnitId, signal: AbortSignal): ContextUnitDetail',
+        description: 'Return the complete model messages represented by one currently visible unit.',
+        parameters: [{ name: 'agent', description: 'live Agent whose current context owns the unit.' }, { name: 'unitId', description: 'stable identity from a current inspection result.' }, { name: 'signal', description: 'request cancellation.' }],
+        returns: 'the current unit metadata and its complete model messages.',
+        throws: ['when cancelled or when the unit is not part of the current context generation.'],
+      },
+      {
+        signature: '@Remote(\'rewrite\') rewrite(agent: Agent, request: ContextRewriteRequest, signal: AbortSignal): Promise<ContextRewriteResult>',
+        description: 'Append a replacement for one editable unit or its dependent suffix, flush the durable rewrite, and optionally queue a no-new-message context run.',
+        parameters: [{ name: 'agent', description: 'live Agent whose current context is rewritten.' }, { name: 'request', description: 'replacement text, mode, expected tail, and continuation choice.' }, { name: 'signal', description: 'cancellation shared with idle maintenance admission.' }],
+        returns: 'durable rewrite identity, replacement seq, shadowed counts, and optional context-run identity.',
+        throws: ['when cancelled, the Agent is busy, or the selected unit, balance, editability, or tail has changed.'],
+      },
+      {
+        signature: '@Remote(\'prepare\') async prepare( agent: Agent, request: ContextPrepareRequest, signal: AbortSignal, ): Promise<ContextPreparation>',
+        description: 'Prepare a balanced current-unit range for durable review without changing model context. A provider failure is recorded and returned as a failed preparation; cancellation still rejects.',
+        parameters: [{ name: 'agent', description: 'live Agent whose current context supplies the selected range and compaction route.' }, { name: 'request', description: 'inclusive current-unit endpoints and optional preservation brief.' }, { name: 'signal', description: 'cancellation for generation and durable progress recording.' }],
+        returns: 'the ready or failed durable preparation after all progress is flushed.',
+        throws: ['when cancelled, another preparation is active, or the selected range is stale or unbalanced.'],
+      },
+      {
+        signature: '@Remote(\'editPreparation\') async editPreparation( agent: Agent, request: ContextPreparationEditRequest, signal: AbortSignal, ): Promise<ContextPreparation>',
+        description: 'Persist one reviewed summary edit while leaving current model context unchanged.',
+        parameters: [{ name: 'agent', description: 'live Agent whose Session owns the preparation.' }, { name: 'request', description: 'ready preparation, non-blank replacement text, and edit source.' }, { name: 'signal', description: 'request cancellation.' }],
+        returns: 'the updated durable preparation after the edit is flushed.',
+        throws: ['when cancelled, the preparation is missing or not ready, or the replacement text is blank.'],
+      },
+      {
+        signature: '@Remote(\'discardPreparation\') async discardPreparation( agent: Agent, request: ContextPreparationRef, signal: AbortSignal, ): Promise<{ discarded: true }>',
+        description: 'Discard one ready or failed preparation without changing current model context.',
+        parameters: [{ name: 'agent', description: 'live Agent whose Session owns the preparation.' }, { name: 'request', description: 'durable preparation identity.' }, { name: 'signal', description: 'request cancellation.' }],
+        returns: 'confirmation after the discard record is flushed.',
+        throws: ['when cancelled or when the preparation is missing or not ready or failed.'],
+      },
+      {
+        signature: '@Remote(\'commitPreparation\') commitPreparation( agent: Agent, request: ContextPreparationRef, signal: AbortSignal, ): Promise<CompactionResult>',
+        description: 'Commit one reviewed preparation after exact current-span revalidation.',
+        parameters: [{ name: 'agent', description: 'idle live Agent whose current context is replaced.' }, { name: 'request', description: 'ready durable preparation identity.' }, { name: 'signal', description: 'cancellation for compaction admission and commit.' }],
+        returns: 'the standard compaction result after the replacement is committed.',
+        throws: ['when cancelled, the Agent is busy, the preparation is not ready, or its selected span is stale.'],
+      },
+      {
+        signature: 'commitPreparationInTurn( agent: Agent, request: ContextPreparationRef, signal: AbortSignal, ): Promise<CompactionResult>',
+        description: 'Commit a preparation inside its caller\'s already-open model turn.',
+        parameters: [{ name: 'agent', description: 'current tool execution owner.' }, { name: 'request', description: 'durable preparation identity.' }, { name: 'signal', description: 'current tool cancellation.' }],
+        returns: 'the standard compaction result.',
+      },
+      {
+        signature: '@Remote(\'historyRead\') historyRead( agent: Agent, request: ContextHistoryReadRequest, signal: AbortSignal, ): Promise<ContextHistoryReadResult>',
+        description: 'Read one bounded page of exact checkpoint originals.',
+        parameters: [{ name: 'agent', description: 'live Agent whose append-only Session log contains the checkpoint.' }, { name: 'request', description: 'checkpoint, traversal mode, cursor, and requested response-byte bound.' }, { name: 'signal', description: 'cancellation for cooperative traversal.' }],
+        returns: 'original-message fragments plus an opaque continuation cursor when more remain.',
+        throws: ['when cancelled, bounds or cursor are invalid, the checkpoint is missing, or one entry cannot fit.'],
+      },
+      {
+        signature: '@Remote(\'historySearch\') historySearch( agent: Agent, request: ContextHistorySearchRequest, signal: AbortSignal, ): Promise<ContextHistorySearchResult>',
+        description: 'Search one checkpoint\'s reachable originals with bounded literal scanning.',
+        parameters: [{ name: 'agent', description: 'live Agent whose append-only Session log contains the checkpoint.' }, { name: 'request', description: 'checkpoint, literal query, traversal options, cursor, and result or scan bounds.' }, { name: 'signal', description: 'cancellation for cooperative scanning.' }],
+        returns: 'literal matches plus an opaque continuation cursor when the traversal is incomplete.',
+        throws: ['when cancelled, query or bounds are invalid, the cursor mismatches, or the checkpoint is missing.'],
       },
     ],
   },
@@ -1861,6 +1969,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Measure current request pressure and surface through the durable tail.\n\nProvider usage is reused only when the latest successful call\'s canonical request envelope matches `requestHeader` and its total is no lower than that call\'s full heuristic anchor; otherwise the complete envelope and surface are heuristically repriced.\n\n`requestHeader` affects request pressure only; surface fields always describe the current session surface. Every call clones those positional nodes, so measurement is O(surface).',
         parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
         returns: 'a detached deeply immutable pressure and surface measurement.',
+      },
+      {
+        signature: 'measureRange( session: Session, from: number, to: number, requestHeader?: EpochHeader, ): TokenRangeMeasurement',
+        description: 'Measure full request pressure while copying only one positional surface range.',
+        parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'from', description: 'inclusive current-surface position.' }, { name: 'to', description: 'exclusive current-surface position.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
+        returns: 'detached totals plus the selected priced nodes.',
       },
       {
         signature: 'estimateMessage(message: Message): number',
@@ -2827,8 +2941,36 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CompactionAgentContext {\n    session: Session;\n    options: {\n        provider?: string;\n        model?: string;\n    };\n}',
   },
   {
+    name: 'CompactionEngine',
+    declaration: 'export abstract class CompactionEngine extends Service {\n    constructor(ctx: Context);\n    abstract compactIfNeeded(agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal): Promise<CompactionResult | null>;\n    abstract compactNow(agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId): Promise<CompactionResult | null>;\n    abstract compactRegion(start: number, end: number, agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionResult>;\n    abstract prepareRegion(request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>): Promise<CompactionPreparation>;\n    abstract commitPrepared(preparation: CompactionPreparation, summary: readonly import(\'@deepseek-ai/dsh-llm\').ContentBlock[], source: \'generated\' | \'human\' | \'model\', admission: \'idle\' | \'current-turn\', agent: ManualCompactAgentContext, signal: AbortSignal): Promise<CompactionResult>;\n}',
+  },
+  {
     name: 'CompactionId',
     declaration: 'export type CompactionId = Branded<\'CompactionId\'>;',
+  },
+  {
+    name: 'CompactionPreparation',
+    declaration: 'export interface CompactionPreparation {\n    request: CompactionPreparationRequest;\n    chunks: CompactionPreparationChunk[];\n    calls: CompactionPreparationCall[];\n    summary: ContentBlock[];\n}',
+  },
+  {
+    name: 'CompactionPreparationCall',
+    declaration: 'export type CompactionPreparationCall = {\n    index: number;\n    stage: \'map\' | \'reduce\';\n    chunkIndexes: number[];\n    summary: ContentBlock[];\n    provider: string;\n    model: string;\n    maxTokens?: number;\n    usage?: TokenUsage;\n} & ({\n    rawOutput: ContentBlock[];\n    llmStreamCall: true;\n} | {\n    rawOutput?: ContentBlock[];\n    llmStreamCall?: never;\n});',
+  },
+  {
+    name: 'CompactionPreparationChunk',
+    declaration: 'export interface CompactionPreparationChunk {\n    index: number;\n    stage: \'map\' | \'reduce\';\n    startSeq: number;\n    endSeq: number;\n    part: number;\n    parts: number;\n    estimatedTokens: number;\n    inputDigest: string;\n}',
+  },
+  {
+    name: 'CompactionPreparationId',
+    declaration: 'export type CompactionPreparationId = Branded<\'CompactionPreparationId\'>;',
+  },
+  {
+    name: 'CompactionPreparationProgress',
+    declaration: 'export interface CompactionPreparationProgress {\n    kind: \'call\';\n    call: CompactionPreparationCall;\n}',
+  },
+  {
+    name: 'CompactionPreparationRequest',
+    declaration: 'export interface CompactionPreparationRequest {\n    preparationId: CompactionPreparationId;\n    start: number;\n    end: number;\n    shadowedSeqs: number[];\n    shadowedDigest: string;\n    shadowedTokenCount: number;\n    unitCount: number;\n    preservationBrief?: string;\n}',
   },
   {
     name: 'CompactionResult',
@@ -2859,8 +3001,108 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ContextFormed = {\n    readonly form?: never;\n} | {\n    readonly form: \'instructions\';\n} | {\n    readonly form: \'catalog\';\n} | {\n    readonly form: \'snapshot\';\n    readonly sections: readonly ContextSnapshotSection[];\n} | {\n    readonly form: \'notice\';\n    readonly summary: string;\n} | {\n    readonly form: \'relay\';\n} | {\n    readonly form: \'recall\';\n};',
   },
   {
+    name: 'ContextHistoryCursor',
+    declaration: 'export type ContextHistoryCursor = Branded<\'ContextHistoryCursor\'>;',
+  },
+  {
+    name: 'ContextHistoryEntry',
+    declaration: 'export interface ContextHistoryEntry {\n    readonly checkpointId: CompactionId;\n    readonly seq: number;\n    readonly role: \'user\' | \'assistant\';\n    readonly offset: number;\n    readonly text: string;\n    readonly complete: boolean;\n    readonly nestedCheckpointId?: CompactionId;\n}',
+  },
+  {
+    name: 'ContextHistoryReadRequest',
+    declaration: 'export interface ContextHistoryReadRequest {\n    readonly checkpointId: CompactionId;\n    readonly recursive?: boolean;\n    readonly cursor?: ContextHistoryCursor;\n    readonly maxBytes?: number;\n}',
+  },
+  {
+    name: 'ContextHistoryReadResult',
+    declaration: 'export interface ContextHistoryReadResult {\n    readonly entries: readonly ContextHistoryEntry[];\n    readonly nextCursor?: ContextHistoryCursor;\n    readonly complete: boolean;\n    readonly returnedBytes: number;\n}',
+  },
+  {
+    name: 'ContextHistorySearchMatch',
+    declaration: 'export interface ContextHistorySearchMatch {\n    readonly checkpointId: CompactionId;\n    readonly seq: number;\n    readonly offset: number;\n    readonly snippet: string;\n    readonly nestedCheckpointId?: CompactionId;\n}',
+  },
+  {
+    name: 'ContextHistorySearchRequest',
+    declaration: 'export interface ContextHistorySearchRequest {\n    readonly checkpointId: CompactionId;\n    readonly query: string;\n    readonly recursive?: boolean;\n    readonly caseSensitive?: boolean;\n    readonly cursor?: ContextHistoryCursor;\n    readonly maxResults?: number;\n    readonly maxScanBytes?: number;\n}',
+  },
+  {
+    name: 'ContextHistorySearchResult',
+    declaration: 'export interface ContextHistorySearchResult {\n    readonly matches: readonly ContextHistorySearchMatch[];\n    readonly nextCursor?: ContextHistoryCursor;\n    readonly complete: boolean;\n    readonly scannedBytes: number;\n}',
+  },
+  {
+    name: 'ContextInspectRequest',
+    declaration: 'export interface ContextInspectRequest {\n    readonly beforeIndex?: number;\n    readonly maxUnits?: number;\n}',
+  },
+  {
+    name: 'ContextPreparation',
+    declaration: 'export interface ContextPreparation {\n    readonly preparationId: CompactionPreparationId;\n    readonly status: ContextPreparationStatus;\n    readonly startSeq: number;\n    readonly endSeq: number;\n    readonly unitCount: number;\n    readonly shadowedTokenCount: number;\n    readonly preservationBrief?: string;\n    readonly summary: string;\n    readonly summarySource: \'generated\' | \'human\' | \'model\';\n    readonly completedCalls: number;\n    readonly chunkCount: number;\n    readonly createdAt: number;\n    readonly error?: string;\n    readonly compactionId?: CompactionId;\n}',
+  },
+  {
+    name: 'ContextPreparationEditRequest',
+    declaration: 'export interface ContextPreparationEditRequest {\n    readonly preparationId: CompactionPreparationId;\n    readonly text: string;\n    readonly source: \'human\' | \'model\';\n}',
+  },
+  {
+    name: 'ContextPreparationRef',
+    declaration: 'export interface ContextPreparationRef {\n    readonly preparationId: CompactionPreparationId;\n}',
+  },
+  {
+    name: 'ContextPreparationStatus',
+    declaration: 'export type ContextPreparationStatus = \'preparing\' | \'ready\' | \'failed\' | \'discarded\' | \'committing\' | \'committed\';',
+  },
+  {
+    name: 'ContextPrepareRequest',
+    declaration: 'export interface ContextPrepareRequest {\n    readonly startUnitId: ContextUnitId;\n    readonly endUnitId: ContextUnitId;\n    readonly preservationBrief?: string;\n}',
+  },
+  {
+    name: 'ContextRewriteId',
+    declaration: 'export type ContextRewriteId = Branded<\'ContextRewriteId\'>;',
+  },
+  {
+    name: 'ContextRewriteMode',
+    declaration: 'export type ContextRewriteMode = \'edit-and-continue\' | \'patch\';',
+  },
+  {
+    name: 'ContextRewriteRequest',
+    declaration: 'export interface ContextRewriteRequest {\n    readonly unitId: ContextUnitId;\n    readonly expectedTailSeq: number;\n    readonly mode: ContextRewriteMode;\n    readonly text: string;\n    readonly continue: boolean;\n}',
+  },
+  {
+    name: 'ContextRewriteResult',
+    declaration: 'export interface ContextRewriteResult {\n    readonly rewriteId: ContextRewriteId;\n    readonly replacementSeq: number;\n    readonly previousGenerationSeq: number | null;\n    readonly shadowedItemCount: number;\n    readonly shadowedTokenCount: number;\n    readonly contextRunId?: ContextRunId;\n}',
+  },
+  {
+    name: 'ContextRunId',
+    declaration: 'export type ContextRunId = Branded<\'ContextRunId\'>;',
+  },
+  {
+    name: 'ContextSnapshot',
+    declaration: 'export interface ContextSnapshot {\n    readonly sessionId: SessionId;\n    readonly logRevision: number;\n    readonly replaceGeneration: number;\n    readonly generationSeq: number | null;\n    readonly tailSeq: number | null;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n    readonly route?: {\n        readonly provider: string;\n        readonly model: string;\n    };\n    readonly unitCount: number;\n    readonly unitOffset: number;\n    readonly hasEarlierUnits: boolean;\n    readonly units: readonly ContextUnit[];\n    readonly preparations: readonly ContextPreparation[];\n}',
+  },
+  {
     name: 'ContextSnapshotSection',
     declaration: 'export interface ContextSnapshotSection {\n    readonly name: string;\n    readonly text: string;\n}',
+  },
+  {
+    name: 'ContextUnit',
+    declaration: 'export interface ContextUnit {\n    readonly id: ContextUnitId;\n    readonly startSeq: number;\n    readonly endSeq: number;\n    readonly kind: ContextUnitKind;\n    readonly role: ContextUnitRole;\n    readonly tokenCount: number;\n    readonly preview: string;\n    readonly time: number;\n    readonly balanced: boolean;\n    readonly editable: boolean;\n    readonly checkpointId?: CompactionId;\n}',
+  },
+  {
+    name: 'ContextUnitDetail',
+    declaration: 'export interface ContextUnitDetail {\n    readonly unit: ContextUnit;\n    readonly messages: readonly ContextUnitMessage[];\n}',
+  },
+  {
+    name: 'ContextUnitId',
+    declaration: 'export type ContextUnitId = Branded<\'ContextUnitId\'>;',
+  },
+  {
+    name: 'ContextUnitKind',
+    declaration: 'export type ContextUnitKind = \'message\' | \'tool-exchange\' | \'checkpoint\';',
+  },
+  {
+    name: 'ContextUnitMessage',
+    declaration: 'export interface ContextUnitMessage {\n    readonly role: \'user\' | \'assistant\';\n    readonly content: ContentBlock[];\n}',
+  },
+  {
+    name: 'ContextUnitRole',
+    declaration: 'export type ContextUnitRole = \'user\' | \'assistant\' | \'context\';',
   },
   {
     name: 'ContinuableCreateRequest',
@@ -4352,11 +4594,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'TokenMeasurement',
-    declaration: 'export interface TokenMeasurement {\n    readonly logRevision: number;\n    readonly baseline: TokenMeasurementBaseline;\n    readonly surfaceDeltaTokens: number;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n    readonly nodes: readonly TokenSurfaceNode[];\n}',
+    declaration: 'export interface TokenMeasurement extends TokenMeasurementTotals {\n    readonly nodes: readonly TokenSurfaceNode[];\n}',
   },
   {
     name: 'TokenMeasurementBaseline',
     declaration: 'export type TokenMeasurementBaseline = {\n    readonly kind: \'none\';\n    readonly tokens: 0;\n} | {\n    readonly kind: \'estimated\';\n    readonly tokens: number;\n} | {\n    readonly kind: \'usage\';\n    readonly tokens: number;\n    readonly usage: Readonly<TokenUsage>;\n};',
+  },
+  {
+    name: 'TokenMeasurementTotals',
+    declaration: 'export interface TokenMeasurementTotals {\n    readonly logRevision: number;\n    readonly baseline: TokenMeasurementBaseline;\n    readonly surfaceDeltaTokens: number;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n}',
+  },
+  {
+    name: 'TokenRangeMeasurement',
+    declaration: 'export interface TokenRangeMeasurement extends TokenMeasurementTotals {\n    readonly rangeStart: number;\n    readonly nodes: readonly TokenSurfaceNode[];\n}',
   },
   {
     name: 'TokenSurfaceNode',

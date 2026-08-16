@@ -88,6 +88,7 @@ function historySnapshot(
   }
   return {
     sessionId: SID,
+    surfaceRevision: null,
     views: {
       get: target => target === 'trajectory' ? trajectory : undefined,
     },

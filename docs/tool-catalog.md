@@ -32,6 +32,7 @@ This table connects model-visible tool names to the plugin package and service s
 | `@deepseek-ai/dsh-tool-ralph` | `ralph` | `ctx.tools`, `ctx.workflowEngine`, `ctx.subagents`, `ctx.systemPrompt`, `a calling Agent (exec.agent parents every fresh round)` | `tool/call`, `tool/result`, `workflow and child session events during execution` | - | A fixed foreground workflow starts one fresh structured child per round; the model selects only the immutable objective and an optional round cap. |
 | `@deepseek-ai/dsh-tool-skill` | `skill` | `ctx.tools`, `ctx.agents`, `ctx.skills` | `tool/call`, `tool/result`, `user/message replacement catalogs via agent.inject()` | - | - |
 | `@deepseek-ai/dsh-tool-session-query` | `session_event_read`, `session_event_search`, `session_event_trace`, `session_search`, `session_trace` | `ctx.tools`, `ctx.systemPrompt`, `ctx.sessionQuery`, `a calling Agent for workspace authority` | `tool/call`, `tool/result` | - | The five read-only tools hide provider cursors and authorize every result from the immutable calling agent session. The package is opt-in; compositions that need enforced deadlines or bounded inline output also mount the generic timeout or spill policies. |
+| `@deepseek-ai/dsh-tool-session-context` | `context_commit`, `context_discard_preparation`, `context_edit_preparation`, `context_inspect`, `context_prepare`, `context_read`, `history_read`, `history_search` | `ctx.tools`, `ctx.systemPrompt`, `ctx.sessionContext`, `a calling Agent and a selected compaction provider for mutation tools` | `tool/call`, `compaction/preparation/* during reviewed range preparation`, `compaction/* plus one replacement user/message when a preparation commits`, `tool/result` | - | Inspection and checkpoint recall are bounded reads. Range compaction remains a prepare, review or edit, then commit operation; every original stays in the append-only Session log. |
 | `@deepseek-ai/dsh-tool-subagent` | `subagent` | `ctx.tools`, `ctx.subagents`, `ctx.systemPrompt` | `tool/call`, `tool/result`, `child session events through the chosen provider` | `subagent`, `subagent_fork` | The registered tool name is the load-time `toolName` config (default `subagent`); the schema above is that default. The shipped compositions load this package once per subagent backend, so the model additionally sees `subagent_fork` bound to the fork backend. Each instance's description, `run_in_background` parameter, and system-prompt policy follow its own `backgroundMode` and `enableRunInBackground`, so the two shipped schemas are not identical: `subagent` is `continuable` and defaults omitted calls to background with automatic settlement delivery, while `subagent_fork` stays `one-shot` and defaults them to foreground — see `packages/bundle/base/cordis.patch.yml` and `examples/acp-agent/cordis.yml`. |
 | `@deepseek-ai/dsh-tool-subagent-control` | `interrupt_agent`, `list_agents`, `send_message` | `ctx.tools`, `ctx.subagents`, `ctx.agents and ctx.sessionProjections (list_agents only)` | `tool/call`, `tool/result`, `child session events through ctx.subagents` | - | The globally named control tools over continuable background subagents: provider-bound `tool-subagent` instances register distinct delegation tools, while this package registers `send_message` and `interrupt_agent` once, plus `list_agents` from its separately loaded `/list-agents` plugin (whose catalog rows use the sessionProjections and live Agent registries). |
 | `@deepseek-ai/dsh-tool-subagent-report` | `report` | `ctx.subagents`, `ctx.systemPrompt`, `a live continuable in-process child Agent` | `tool/call`, `tool/result`, `a user-role message in the direct parent session` | - | Registered per continuable in-process child rather than globally, so this schema is visible only inside such a child and survives its global `toolFilter`. The same contribution installs the child-scoped `tool:report` prompt section, which this catalog does not render. The parent-facing `send_message` tool is installed independently. |
@@ -1467,6 +1468,220 @@ Read the authorized session lineage around one session, including complete visib
 Source: [`packages/session-query/tool-session-query/src/index.ts`](../packages/session-query/tool-session-query/src/index.ts)
 
 The five read-only tools hide provider cursors and authorize every result from the immutable calling agent session. The package is opt-in; compositions that need enforced deadlines or bounded inline output also mount the generic timeout or spill policies.
+
+<a id="deepseek-aidsh-tool-session-context"></a>
+
+## `@deepseek-ai/dsh-tool-session-context`
+
+### `context_commit`
+
+Commit one reviewed preparation inside the current turn. This replaces its exact range in future model context; originals remain recallable in the append-only log.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Ready preparation id."
+    }
+  },
+  "required": [
+    "preparation_id"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_discard_preparation`
+
+Discard one ready or failed preparation without changing current context.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Preparation id to discard."
+    }
+  },
+  "required": [
+    "preparation_id"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_edit_preparation`
+
+Replace the review summary of one ready preparation. This still does not change current context.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Opaque preparation id from context_prepare or context_inspect."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Complete replacement checkpoint Markdown."
+    }
+  },
+  "required": [
+    "preparation_id",
+    "summary"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_inspect`
+
+Inspect the exact current model-visible context as balanced units, token prices, generations, checkpoints, and pending reviewed preparations.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "before_index": {
+      "type": "integer",
+      "description": "Exclusive unit index for an earlier page. Omit to read the current tail."
+    },
+    "limit": {
+      "type": "integer",
+      "description": "Maximum units to return, capped at 100."
+    }
+  }
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_prepare`
+
+Generate and durably record a reviewable summary for a contiguous balanced unit range without changing current context.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "start_unit_id": {
+      "type": "string",
+      "description": "First unit id from context_inspect."
+    },
+    "end_unit_id": {
+      "type": "string",
+      "description": "Last unit id from context_inspect."
+    },
+    "preservation_brief": {
+      "type": "string",
+      "description": "Exact facts, literals, or artifacts the summary must preserve."
+    }
+  },
+  "required": [
+    "start_unit_id",
+    "end_unit_id"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_read`
+
+Read the complete current content of one unit_id returned by context_inspect.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "unit_id": {
+      "type": "string",
+      "description": "Opaque current Context unit id."
+    }
+  },
+  "required": [
+    "unit_id"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `history_read`
+
+Read a bounded page of exact originals shadowed by one checkpoint, optionally expanding nested checkpoints recursively.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "description": "Checkpoint id from context_inspect."
+    },
+    "cursor": {
+      "type": "string",
+      "description": "Opaque nextCursor from the previous history_read page."
+    },
+    "recursive": {
+      "type": "boolean",
+      "description": "Expand nested checkpoints. Defaults to true."
+    }
+  },
+  "required": [
+    "checkpoint_id"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `history_search`
+
+Search exact originals reachable from one checkpoint with a bounded literal query.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "description": "Checkpoint id from context_inspect."
+    },
+    "query": {
+      "type": "string",
+      "description": "Literal text to find."
+    },
+    "cursor": {
+      "type": "string",
+      "description": "Opaque nextCursor from the previous search page."
+    },
+    "case_sensitive": {
+      "type": "boolean",
+      "description": "Use exact case. Defaults to false."
+    },
+    "recursive": {
+      "type": "boolean",
+      "description": "Search nested checkpoints. Defaults to true."
+    }
+  },
+  "required": [
+    "checkpoint_id",
+    "query"
+  ]
+}
+```
+
+Source: [`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+Inspection and checkpoint recall are bounded reads. Range compaction remains a prepare, review or edit, then commit operation; every original stays in the append-only Session log.
 
 <a id="deepseek-aidsh-tool-subagent"></a>
 

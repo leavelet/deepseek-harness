@@ -6,8 +6,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { TrajectoryTable } from '../src/client/TrajectoryTable.tsx'
 import type { TrajectoryTurnModel } from '../src/client/layout.ts'
 
-afterEach(() => {
+afterEach(async () => {
+  const virtualizerMounted = document.querySelector('[data-virtual-position]') !== null
   cleanup()
+  // TanStack Virtual's scroll-end fallback retains its 150 ms timeout after
+  // observer disposal. Let virtualized cases settle while jsdom still owns window.
+  if (virtualizerMounted) await new Promise(resolve => window.setTimeout(resolve, 175))
   vi.restoreAllMocks()
   Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo')
 })

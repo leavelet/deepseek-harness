@@ -1,10 +1,10 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, { ContextRunId, type Agent, type ContextRunAgent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import { MockAdapter, textResponse } from './mock-adapter.ts'
@@ -108,6 +108,177 @@ describe('Agent', () => {
 
     expect(agent.session.events.some(event => event.type === 'user/message')).toBe(true)
     expect(adapter.requests).toHaveLength(1)
+  })
+
+  it('runs from a committed replacement without appending a fabricated user message', async () => {
+    const adapter = new MockAdapter([textResponse('first answer'), textResponse('rewritten answer')])
+    const ctx = await harness(adapter)
+    const agent = ctx.agentLoop.create(SessionId('context-run'), {
+      provider: 'mock', model: 'mock',
+    }) as ContextRunAgent
+    send(agent, 'original')
+    await agent.whenIdle()
+
+    const shadowed = [...agent.session.surface.nodes]
+    const replacement = agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'edited' }],
+      source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', start: shadowed[0]!, end: shadowed.at(-1)! },
+      sourceEventSeqs: shadowed,
+    })
+    const userMessagesBefore = [...agent.session.readLog().valuesOf(['user/message'])]
+
+    agent.runFromContext({
+      contextRunId: ContextRunId('context-run-1'),
+      generationSeq: replacement.seq,
+      source: { kind: 'context-rewrite' },
+    })
+    await agent.whenIdle()
+
+    expect(userMessagesBefore).toHaveLength(2)
+    expect([...agent.session.readLog().valuesOf(['user/message'])]).toHaveLength(2)
+    expect(agent.session.events.filter(event => event.type.startsWith('agent/context-run')).map(event => ({
+      type: event.type,
+      data: event.data,
+    }))).toEqual([
+      {
+        type: 'agent/context-run/requested',
+        data: {
+          contextRunId: 'context-run-1',
+          generationSeq: replacement.seq,
+          source: { kind: 'context-rewrite' },
+        },
+      },
+      {
+        type: 'agent/context-run/claimed',
+        data: { contextRunId: 'context-run-1', turn: 2 },
+      },
+    ])
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[1]?.messages.map(message => message.content)).toEqual([
+      [{ type: 'text', text: 'edited' }],
+    ])
+  })
+
+  it('orders a maintenance-requested context run before a later queued turn', async () => {
+    const adapter = new MockAdapter([
+      textResponse('first answer'),
+      textResponse('rewritten answer'),
+      textResponse('queued answer'),
+    ])
+    const ctx = await harness(adapter)
+    const agent = ctx.agentLoop.create(SessionId('context-run-maintenance'), {
+      provider: 'mock', model: 'mock',
+    }) as ContextRunAgent
+    send(agent, 'original')
+    await agent.whenIdle()
+    const shadowed = [...agent.session.surface.nodes]
+    const replacement = agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'edited' }], source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', start: shadowed[0]!, end: shadowed.at(-1)! },
+      sourceEventSeqs: shadowed,
+    })
+    const release = Promise.withResolvers<undefined>()
+
+    const maintenance = agent.runMaintenance(async () => {
+      agent.runFromContext({
+        contextRunId: ContextRunId('maintenance-run'),
+        generationSeq: replacement.seq,
+        source: { kind: 'context-rewrite' },
+      })
+      send(agent, 'queued after rewrite')
+      await release.promise
+    })
+    expect(adapter.requests).toHaveLength(1)
+    release.resolve(undefined)
+    await maintenance
+    await agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(3)
+    expect(adapter.requests[1]?.messages.map(message => message.content)).toEqual([
+      [{ type: 'text', text: 'edited' }],
+    ])
+    expect(adapter.requests[2]?.messages.at(-1)?.content).toEqual([
+      { type: 'text', text: 'queued after rewrite' },
+    ])
+    expect(agent.session.events.filter(event => event.type === 'turn/start').map(event => event.data.turn))
+      .toEqual([1, 2, 3])
+  })
+
+  it('resumes one durable unclaimed context run after publication', async () => {
+    const adapter = new MockAdapter([textResponse('resumed answer')])
+    const ctx = await harness(adapter)
+    const seed = Session.create(SessionId('context-run-seed'))
+    const original = seed.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'original' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const replacement = seed.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'edited' }], source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', start: original.seq, end: original.seq },
+      sourceEventSeqs: [original.seq],
+    })
+    seed.append('agent/context-run/requested', {
+      contextRunId: ContextRunId('restored-run'),
+      generationSeq: replacement.seq,
+      source: { kind: 'context-rewrite' },
+    })
+
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('context-run-restored'),
+      seed: seed.events,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    await handle.agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(adapter.requests[0]?.messages.map(message => message.content)).toEqual([
+      [{ type: 'text', text: 'edited' }],
+    ])
+    expect(handle.agent.session.events.find(event => event.type === 'agent/context-run/claimed')?.data)
+      .toEqual({ contextRunId: 'restored-run', turn: 1 })
+    await handle.dispose()
+  })
+
+  it('cancels a restored stale context run without opening an empty turn', async () => {
+    const adapter = new MockAdapter([])
+    const ctx = await harness(adapter)
+    const seed = Session.create(SessionId('stale-context-run-seed'))
+    const original = seed.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'original' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const firstReplacement = seed.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first edit' }], source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', start: original.seq, end: original.seq },
+      sourceEventSeqs: [original.seq],
+    })
+    seed.append('agent/context-run/requested', {
+      contextRunId: ContextRunId('stale-restored-run'),
+      generationSeq: firstReplacement.seq,
+      source: { kind: 'context-rewrite' },
+    })
+    seed.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'newer edit' }], source: { kind: 'user' },
+    }), {
+      surfaceOp: { op: 'replace', start: firstReplacement.seq, end: firstReplacement.seq },
+      sourceEventSeqs: [firstReplacement.seq],
+    })
+
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('stale-context-run-restored'),
+      seed: seed.events,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    await handle.agent.whenIdle()
+
+    expect(adapter.requests).toHaveLength(0)
+    expect([...handle.agent.session.readLog().valuesOf(['turn/start'])]).toHaveLength(0)
+    expect([...handle.agent.session.readLog().valuesOf(['agent/context-run/cancelled'])].at(-1)?.data)
+      .toEqual({ contextRunId: 'stale-restored-run', reason: 'stale-generation' })
+    await handle.dispose()
   })
 
   it('emits one running and idle transition for one completed turn', async () => {

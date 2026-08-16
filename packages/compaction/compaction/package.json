@@ -30,12 +30,17 @@
       "types": "./lib/types/checkpoint.d.ts",
       "default": "./lib/types/checkpoint.js"
     },
+    "./directory": {
+      "types": "./lib/types/directory.d.ts",
+      "default": "./lib/directory.js"
+    },
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "lib/invariant.js",
+    "lib/directory.js",
     "lib/types/**/*.js",
     "lib/types/**/*.d.ts"
   ],

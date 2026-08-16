@@ -38,6 +38,9 @@
       "path": "../../session/session-persistence"
     },
     {
+      "path": "../../session/session-context"
+    },
+    {
       "path": "../../extensions/cordis-host-runner"
     },
     {

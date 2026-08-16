@@ -1,0 +1,161 @@
+import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import {
+  CompactionPreparationId,
+  compactionPreparationDigest,
+} from '@deepseek-ai/dsh-compaction'
+import type { CompactionPreparationProgress, CompactionPreparationRequest } from '@deepseek-ai/dsh-compaction'
+import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import type { SummarizationInput, SummaryResult } from '../src/summarizer.ts'
+
+class PreparationEngine extends BasicCompactionEngine {
+  readonly inputs: SummarizationInput[] = []
+  active = 0
+  maxActive = 0
+
+  protected override async summarize(input: SummarizationInput): Promise<SummaryResult> {
+    this.inputs.push(input)
+    this.active += 1
+    this.maxActive = Math.max(this.maxActive, this.active)
+    await Promise.resolve()
+    this.active -= 1
+    const stage = input.kind === 'range' ? input.stage : 'prefix'
+    return {
+      summary: [{ type: 'text', text: `${stage} summary ${this.inputs.length}` }],
+      provider: 'preparation-test',
+      model: 'preparation-test',
+    }
+  }
+}
+
+function harness(): { ctx: Context; engine: PreparationEngine; agent: Agent } {
+  const ctx = new Context()
+  void new SessionStore(ctx)
+  void new TokenMeter(ctx)
+  const engine = new PreparationEngine(ctx, {
+    auto: false,
+    maxTokens: 32,
+    preparationChunkTokens: 128,
+    preparationConcurrency: 2,
+  })
+  const session = ctx.sessions.create(SessionId('prepared-range'))
+  for (let index = 0; index < 4; index += 1) {
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: `message-${index} ${'payload '.repeat(100)}` }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+  }
+  const agent = {
+    id: session.id,
+    session,
+    ctx,
+    options: { provider: 'preparation-test', model: 'preparation-test' },
+    runMaintenance: <T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+      task(new AbortController().signal),
+  } as Agent
+  return { ctx, engine, agent }
+}
+
+function request(agent: Agent): CompactionPreparationRequest {
+  const nodes = [...agent.session.surface.nodes]
+  const measurement = agent.ctx.tokenMeter.measure(agent.session)
+  return {
+    preparationId: CompactionPreparationId('prepared-range-1'),
+    start: nodes[0]!,
+    end: nodes[2]!,
+    shadowedSeqs: nodes.slice(0, 3),
+    shadowedDigest: compactionPreparationDigest(nodes.slice(0, 3)),
+    shadowedTokenCount: measurement.nodes.slice(0, 3).reduce((sum, node) => sum + node.tokens, 0),
+    unitCount: 3,
+    preservationBrief: 'Keep exact message labels.',
+  }
+}
+
+describe('reviewed range preparation', () => {
+  it('uses bounded concurrent map/reduce calls and mutates no surface before commit', async () => {
+    const { engine, agent } = harness()
+    const before = [...agent.session.surface.nodes]
+    const progress: CompactionPreparationProgress[] = []
+    const preparationRequest = request(agent)
+    const fullMeasure = vi.spyOn(agent.ctx.tokenMeter, 'measure')
+    const rangeMeasure = vi.spyOn(agent.ctx.tokenMeter, 'measureRange')
+    const prepared = await engine.prepareRegion(
+      preparationRequest,
+      agent,
+      new AbortController().signal,
+      (item) => {
+        progress.push(item)
+        return Promise.resolve()
+      },
+    )
+
+    expect(agent.session.surface.nodes).toEqual(before)
+    expect(agent.session.surface.replaceGeneration).toBe(0)
+    expect(prepared.chunks.filter(chunk => chunk.stage === 'map').length).toBeGreaterThan(3)
+    expect(prepared.calls.some(call => call.stage === 'reduce')).toBe(true)
+    expect(progress.map(item => item.call.index)).toEqual(
+      [...progress.map(item => item.call.index)].sort((left, right) => left - right),
+    )
+    expect(engine.maxActive).toBe(2)
+    expect(fullMeasure).not.toHaveBeenCalled()
+    expect(rangeMeasure).toHaveBeenCalledWith(agent.session, 0, 3)
+
+    agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'later append outside the prepared span' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const result = await engine.commitPrepared(
+      prepared,
+      [{ type: 'text', text: 'reviewed compact summary' }],
+      'human',
+      'idle',
+      agent,
+      new AbortController().signal,
+    )
+
+    expect(fullMeasure).not.toHaveBeenCalled()
+    expect(rangeMeasure.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(result.shadowedSeqs).toEqual(before.slice(0, 3))
+    expect(agent.session.deriveMessages().at(-1)?.content).toEqual([
+      { type: 'text', text: 'later append outside the prepared span' },
+    ])
+    const summary = [...agent.session.readLog().reverseValuesOf(['compaction/summary'])][0]
+    expect(summary?.data).toMatchObject({
+      preparationId: prepared.request.preparationId,
+      summarySource: 'human',
+    })
+  })
+
+  it('rejects changed selected membership before opening a compaction bracket', async () => {
+    const { engine, agent } = harness()
+    const prepared = await engine.prepareRegion(
+      request(agent),
+      agent,
+      new AbortController().signal,
+      () => Promise.resolve(),
+    )
+    const first = agent.session.surface.nodes[0]!
+    agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'replacement' }],
+      source: { kind: 'plugin', plugin: 'test' },
+    }), {
+      surfaceOp: { op: 'replace', start: first, end: first },
+      sourceEventSeqs: [first],
+    })
+
+    await expect(engine.commitPrepared(
+      prepared,
+      [{ type: 'text', text: 'reviewed compact summary' }],
+      'generated',
+      'idle',
+      agent,
+      new AbortController().signal,
+    )).rejects.toMatchObject({ code: 'changed' })
+    expect([...agent.session.readLog().valuesOf(['compaction/start'])]
+      .some(event => event.data.preparationId === prepared.request.preparationId)).toBe(false)
+  })
+})

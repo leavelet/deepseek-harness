@@ -1,0 +1,57 @@
+- banner:
+  - navigation "Session hierarchy":
+    - button "Context management verification" [disabled]
+  - button "Session log":
+    - text: Session log
+    - img
+  - tablist:
+    - tab "Chat"
+    - tab "Context" [selected]
+    - tab "Trajectory"
+- heading "Context" [level=1]
+- text: Context version 1
+- paragraph: 3 units
+- button "Refresh"
+- text: Conversation context
+- strong: ~183
+- text: System prompt
+- strong: ~0
+- text: Tool definitions
+- strong: ~0
+- text: Estimated total
+- strong: ~183
+- 'button "Background context Compaction checkpoint #22 About 146 tokens This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established back…"'
+- button "View complete content": •••
+- 'button "User #8 About 18 tokens Current request that will be corrected."'
+- button "View complete content": •••
+- 'button "Assistant #10 About 19 tokens Current answer derived from the old request."'
+- button "View complete content": •••
+- complementary "Context unit":
+  - heading "Context unit" [level=2]
+  - button "Close context unit"
+  - text: User
+  - paragraph: This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Later context wins if it conflicts with this checkpoint. Continue the task directly from the messages that follow, without acknowledging this checkpoint.
+  - text: <compacted-summary>
+  - heading "Background Facts Still in Force" [level=2]
+  - list:
+    - listitem: ARCHIVE_FACT_42
+  - heading "Open Threads Originating Here" [level=2]
+  - list:
+    - listitem: Continue the current request.
+  - text: </compacted-summary>
+  - heading "Checkpoint originals" [level=3]
+  - textbox "Search originals": ARCHIVE_FACT_42
+  - button "Search"
+  - heading "Original messages" [level=4]
+  - text: <message role="user"> <text> Original request with ARCHIVE_FACT_42. background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background background </text> </message> <message role="assistant"> <text> Original response. result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result result </text> </message>
+  - heading "Search results (1)" [level=4]
+  - text: <message role="user"> <text> Original request with ARCHIVE_FACT_42. background background background background background background background b…
+- textbox "Message the agent"
+- button "Commands":
+  - img
+- 'button "Access mode, current: Workspace Write"': Workspace Write
+- button "Select model, current DeepSeek-V4-Flash":
+  - text: DeepSeek-V4-Flash
+  - img
+- button "Send message" [disabled]
+- text: 2 turns · 2 steps

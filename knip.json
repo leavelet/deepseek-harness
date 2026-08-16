@@ -355,6 +355,11 @@
         "tests/**/*.ts"
       ]
     },
+    "packages/session/session-context": {
+      "ignoreDependencies": [
+        "zod"
+      ]
+    },
     "packages/util/brand": {
       "project": [
         "src/**/*.ts"

@@ -615,10 +615,10 @@ describe('compactNow transaction and failure classification', () => {
     const session = closedConversation(2)
     const agent = fakeAgent(session, () => () => undefined)
     const meter = ctx.tokenMeter
-    const original = meter.measure.bind(meter)
+    const original = meter.measureRange.bind(meter)
     compact.duringSummary = () => {
-      vi.spyOn(meter, 'measure').mockImplementationOnce((target) => {
-        const measurement = original(target)
+      vi.spyOn(meter, 'measureRange').mockImplementationOnce((target, from, to, header) => {
+        const measurement = original(target, from, to, header)
         return {
           ...measurement,
           nodes: measurement.nodes.map((node, index) =>

@@ -1,6 +1,6 @@
 # Agent Note: 可回溯压缩：索引检查点、状态检查点与会话内历史回溯
 
-Status: proposed
+Status: rejected — 已由统一的 Session 上下文代际与后端无关的检查点召回取代
 
 [English](2026-07-06-recallable-compaction.md) | 中文
 
@@ -13,6 +13,8 @@ Status: proposed
 主流编码 harness 都没有让模型在循环内回溯，而且调研过的实现均未让压缩感知前缀缓存。事件溯源会话具备持久原文、可按 seq 寻址和精确回放的特征，是支持这两项功能的天然底座。
 
 ## 提案
+
+本提案被拒绝，改用[已实现的 Session 上下文管理决策](../../implemented/feature/2026-08-16-session-context-management.md)中的提供方无关来源记录与有界召回。该拒绝记录继续作为 active guardrail，防止召回再次绑定第二套保留算法，或在每次请求中永久加入索引存根目录。
 
 把检查点拆为两类，并让被遮蔽的历史重新可达。
 

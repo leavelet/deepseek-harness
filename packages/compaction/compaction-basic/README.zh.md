@@ -15,7 +15,8 @@
 - **不依赖模型的剪枝**：在压力或规范溢出符合条件后，可选的 [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.md) 服务会在选择范围之前改写超大工具结果。Compact-basic 通过 `ctx.tokenMeter` 重新测量；如果压力已回到安全范围，就跳过摘要，否则对已剪枝的表层进行摘要。低于压力的步骤检查绝不剪枝。
 - **保留**：压缩最旧的完整表层单元，同时保留近期尾部，并通过 [`dsh-compaction` 边界 helper](../compaction/README.md#tool-pairing-boundaries) 将切分点调整到工具调用／结果配对平衡的位置。轮次边界不会保护失控轮次内的旧步骤。尚未闭合且不可分的尾部会在闭合前拒绝压缩。当闭合的超大工具单元以文本型结果为可移除主体时，可选 pruner 可以修复它；不可分的非工具单元与不可剪枝的工具剩余部分不在范围内。
 - **收敛**：最多按 `compactionRetries` 重试头部检查点压缩；拒绝不能缩小源内容的摘要，如果重试仍无法回到阈值以下，则抛出异常。
-- **摘要**：直接 `llm/stream` 调用使用已配置的提供方／模型对与上限，回退到最新已记录请求目标，然后再回退到 agent（智能体）目标，而不运行仅用于 agent loop 的 `agent/request` 扩展点。该调用会逐字回放会话自身的系统提示词、工具与已遮蔽区域消息（包括图片引用），并将压缩指令作为最后一条 user 消息追加，从而复用提供方的热前缀 cache，而非使它失效。所选适配器必须解析或明确拒绝这些图片。它将 `GenerateOptions.purpose` 设为 `compaction`，适配器可将其作为请求归因转发（DeepSeek 适配器发送 `x-deepseek-harness-compact: 1`），但不会触碰模型可见的请求体。只有返回的文本会进入检查点；推理（reasoning）和工具调用都会被排除，以免泄露私有推理或产生遗留调用；图片输出会以 `UNSUPPORTED_CONTENT` 失败，而不是消失。
+- **摘要**：直接 `llm/stream` 调用使用已配置的提供方／模型对与上限，回退到最新已记录请求目标，然后再回退到 agent（智能体）目标，而不运行仅用于 agent loop 的 `agent/request` 扩展点。自动与 `/compact` 调用会回放对话前缀以复用 cache；评审中的中间范围只发送位置局部规范文档，因此成本不会随无关保留历史增长。每次调用都会把 `GenerateOptions.purpose` 设为 `compaction`。只有返回文本进入检查点；图片输出以 `UNSUPPORTED_CONTENT` 失败。
+- **可评审 preparation**：选中的平衡单元形成有界 map 文档；超大文档会在不拆分表层单元的情况下分片，有界并发调用再将它们 reduce 为一份摘要，并返回每次已完成调用供持久评审。Commit 会在打开标准 bracket 前重新校验成员关系、digest、token 价格、平衡与缩减。
 - **框定**：替换 user 消息使用 `<compacted-summary>` 标签标记已建立的检查点上下文。原始摘要保留在 `compaction/summary` 事件上，后续自动周期会合并之前的检查点。
 - **生命周期**：所有入口点共享一个先记录标记的区域事务。它会验证范围与活动锁，同步追加 `compaction/start`，准备并等待摘要，重新验证，再追加 `compaction/summary` 和替换，最后恰好进行一次闭合尝试。自动调用和显式范围调用要求数字标识的开放轮次归属，并要求整个表层保持稳定；串行 `agent/pre-step` listener 会在派生请求之前检查压力，而规范提供方溢出则经由 `agent/request-error` 进入，并且只在表层取得持久进展后才允许重试。`compactNow()` 会预留空闲接纳，使用 `turn: null`，允许所选 span 之外追加仅追加上下文，flush 每次已闭合尝试，并在 `finally` 中释放接纳预留。
 - **溢出恢复**：提供方已确认的溢出不需容量元数据。它会绕过常规压力与保留，执行剪枝，再尝试一次最大平衡头部缩减，并留下最新不可分单元。只要 `surface.replaceGeneration` 前进，就允许重试，包括剪枝在后续摘要工作抛出异常前已落地的情况。如果没有替换、目标特定上限已耗尽、已取消，或遇到未知／非规范错误，则保留原始提供方失败。
@@ -37,6 +38,8 @@
 | `maxTokens` | 否（默认 `8192`） | 摘要调用的提供方生成上限；可包含推理 token。 |
 | `compactionRetries` | 否（默认 `1`） | 压力仍高于阈值时，在首次尝试后进行的额外尝试次数。 |
 | `maxOverflowRetries` | 否（默认 `1`） | 规范上下文窗口溢出后的最大重试次数；`0` 只禁用恢复。 |
+| `preparationChunkTokens` | 否（默认 `48000`） | 一次可评审范围 map/reduce 调用的最大估算输入 token；必须大于 `maxTokens`。 |
+| `preparationConcurrency` | 否（默认 `2`） | 可评审范围 preparation 期间同时活跃的提供方调用上限。 |
 | `modelPolicies` | 否（默认 `[]`） | 精确的 `{ provider, model, ...partialPolicy }` 覆盖；匹配使用两个字段，不依赖 `listModels()`。 |
 | `auto` | 否（默认 `true`） | 注册步骤边界压力与溢出恢复 listener。设为 `false` 则仅手动执行。 |
 
@@ -91,7 +94,7 @@ export function apply(ctx: Context): void {
 ##### 会话检查点前导
 
 ```markdown
-This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.
+This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Later context wins if it conflicts with this checkpoint. Continue the task directly from the messages that follow, without acknowledging this checkpoint.
 ```
 
 #### Token 影响
@@ -102,7 +105,7 @@ This is an automatically generated checkpoint condensing an earlier span of the 
 
 它是替换，而非仅追加。每个检查点都会使从第一个已替换历史 token 起的复用失效；该范围之前未更改的请求前缀仍可复用。
 
-### 辅助摘要器请求
+### 自动与 `/compact` 摘要器请求
 
 #### 模型看到的内容
 
@@ -154,6 +157,20 @@ Rules:
 #### KV Cache 影响
 
 已回放系统提示词、工具与已遮蔽区域消息与会话最后一个已路由请求逐字匹配，因此提供方的热前缀 cache 可复用至尾随指令之前；只有该指令与摘要输出未缓存。将摘要器路由到不同提供方／模型，或压缩非头部范围，都会放弃该复用。
+
+### 可评审范围 preparation 请求
+
+#### 模型看到的内容
+
+每次 map 调用接收一份所选规范上下文文档，每次 reduce 调用接收部分摘要。指令说明结果只替换该位置，禁止推断全局当前工作，要求 `Outcomes`、`Decisions and Constraints`、`Artifacts and State Changes`、`Commands, Errors, and Results`、`Background Facts Still in Force`、`Open Threads Originating Here` 与 `Literal Anchors` 七个章节，并携带可选保留说明。
+
+#### Token 影响
+
+所选范围按 `preparationChunkTokens` 拆分；map 与 reduction 调用都使用已配置的 `maxTokens` 输出上限。系统可能需要多次调用，但绝不会包含无关 Context。Commit 前，preparation 不增加任何对话消息。
+
+#### KV Cache 影响
+
+范围调用是彼此独立的位置局部请求，不承诺复用对话前缀。之后 commit 会保留所选范围之前的对话前缀，并从该位置开始使其失效。
 
 ## 已知限制与暂缓事项
 

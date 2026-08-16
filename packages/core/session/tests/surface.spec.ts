@@ -320,6 +320,7 @@ describe('SurfaceManager', () => {
 
     const folded = foldSurface(s.events)
     expect(folded.nodes).toEqual(s.surface.nodes)
+    expect(folded.generationSeq).toBe(3)
     expect(folded.replacements).toEqual([
       { seq: 2, start: 0, end: 0, shadowedSeqs: [0] },
       { seq: 3, start: 2, end: 1, shadowedSeqs: [2, 1] },
@@ -956,11 +957,13 @@ describe('SurfaceManager.replaceGeneration', () => {
     // Read the generation FIRST — before nodes — so the getter itself folds
     // the pending delta rather than piggybacking on a nodes read.
     expect(s.surface.replaceGeneration).toBe(0)
+    expect(s.surface.generationSeq).toBeNull()
 
     const nodes = s.surface.nodes
-    s.append('user/message', createUserMessage({
+    const replacement = s.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'summary' }], source: { kind: 'plugin', plugin: 'compact' },
     }), { surfaceOp: { op: 'replace', start: nodes[0]!, end: nodes[1]! }, sourceEventSeqs: [nodes[0]!, nodes[1]!] })
     expect(s.surface.replaceGeneration).toBe(1)
+    expect(s.surface.generationSeq).toBe(replacement.seq)
   })
 })
