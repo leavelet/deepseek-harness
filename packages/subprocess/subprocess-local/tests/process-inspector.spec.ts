@@ -28,6 +28,8 @@ function fakeInternals() {
   let nextFd = 10
   let ps = ''
   let tpgid = '0'
+  let now = 0
+  const directoryReads = new Map<string, number>()
   const internals: ProcessInspectorInternals = {
     readFile(path) {
       const value = files.get(path)
@@ -35,6 +37,7 @@ function fakeInternals() {
       return value
     },
     readDir(path) {
+      directoryReads.set(path, (directoryReads.get(path) ?? 0) + 1)
       const value = dirs.get(path)
       if (value === undefined) throw new Error(`missing ${path}`)
       return value
@@ -58,11 +61,14 @@ function fakeInternals() {
       return ps
     },
     kill(pid, signal) { kills.push([pid, signal]) },
+    now: () => now,
   }
   return {
     internals, files, dirs, memories, kills,
     setPs(value: string) { ps = value },
     setTpgid(value: string) { tpgid = value },
+    advance(ms: number) { now += ms },
+    directoryReadCount(path: string) { return directoryReads.get(path) ?? 0 },
   }
 }
 
@@ -91,7 +97,7 @@ describe('Linux process inspector', () => {
 
     const fake = fakeInternals()
     fake.dirs.set('/proc', ['x', '10', '11', '12', '13', '14'])
-    fake.files.set('/proc/10/stat', stat(10, 20, 30, 40, '500'))
+    fake.files.set('/proc/10/stat', stat(10, 20, 30, 40, '500', 13))
     fake.files.set('/proc/11/stat', stat(11, 21, 30, -1, '501'))
     fake.files.set('/proc/12/stat', stat(12, 22, 30, -1, '502', 10))
     fake.files.set('/proc/13/stat', stat(13, 23, 30, -1, '503', 12))
@@ -154,6 +160,50 @@ describe('Linux process inspector', () => {
     fake.files.set('/proc/101/task/102/syscall', syscall(232, 5, 0, 1))
     fake.files.set('/proc/101/fdinfo/5', 'pos: 0\ntfd: 0 events: 19\n')
     expect(inspector.isStdinWaiting(77)).toBe(true)
+  })
+
+  it('reuses one bounded process-table snapshot and refreshes on expiry or exact reads', () => {
+    const fake = fakeInternals()
+    fake.dirs.set('/proc', ['10', '11'])
+    fake.files.set('/proc/10/stat', stat(10, 77, 10, 77, '1'))
+    fake.files.set('/proc/11/stat', stat(11, 88, 10, 77, '2', 10))
+    fake.dirs.set('/proc/10/task', ['10'])
+    fake.files.set('/proc/10/task/10/syscall', syscall(0, 0))
+    const inspector = createProcessInspector('linux', 'x64', fake.internals)
+
+    expect(inspector.processTree(10, 50)).toEqual([
+      { pid: 11, started: '2' },
+      { pid: 10, started: '1' },
+    ])
+    expect(inspector.processSession(10, 50)).toEqual([
+      { pid: 10, started: '1' },
+      { pid: 11, started: '2' },
+    ])
+    expect(inspector.isStdinWaiting(77, 50)).toBe(true)
+    expect(fake.directoryReadCount('/proc')).toBe(1)
+
+    fake.advance(50)
+    expect(inspector.processTree(10, 50)).toHaveLength(2)
+    expect(fake.directoryReadCount('/proc')).toBe(1)
+    fake.advance(1)
+    expect(inspector.processTree(10, 50)).toHaveLength(2)
+    expect(fake.directoryReadCount('/proc')).toBe(2)
+    expect(inspector.processTree(10)).toHaveLength(2)
+    expect(fake.directoryReadCount('/proc')).toBe(3)
+  })
+
+  it('revalidates cached process-group candidates before reporting an input wait', () => {
+    const fake = fakeInternals()
+    fake.dirs.set('/proc', ['10'])
+    fake.files.set('/proc/10/stat', stat(10, 77, 10, 77, '1'))
+    fake.dirs.set('/proc/10/task', ['10'])
+    fake.files.set('/proc/10/task/10/syscall', syscall(0, 0))
+    const inspector = createProcessInspector('linux', 'x64', fake.internals)
+
+    expect(inspector.isStdinWaiting(77, 50)).toBe(true)
+    fake.files.set('/proc/10/stat', stat(10, 88, 10, 88, '1'))
+    expect(inspector.isStdinWaiting(77, 50)).toBe(false)
+    expect(fake.directoryReadCount('/proc')).toBe(1)
   })
 
   it('fails closed on unsupported, malformed, unreadable, or non-stdin waits', () => {

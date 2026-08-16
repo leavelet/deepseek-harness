@@ -289,7 +289,7 @@ describe('LocalSubprocessRuntime', () => {
     expect(process.listeners('exit')).not.toContain(listener)
   })
 
-  it('releases a terminal after top-level exit reaches quiescence', async () => {
+  it('shares the default inspector and releases terminals after top-level exit reaches quiescence', async () => {
     let exitListener: ((event: { exitCode: number; signal?: number }) => void) | undefined
     const inspector = {
       foregroundPgid: () => undefined,
@@ -310,11 +310,15 @@ describe('LocalSubprocessRuntime', () => {
       write: () => {},
       kill: () => {},
     }
+    let inspectorCreations = 0
     vi.resetModules()
     vi.doMock('node-pty', () => ({ spawn: () => terminal }))
     vi.doMock('../src/process-inspector.ts', async importOriginal => ({
       ...await importOriginal<typeof import('../src/process-inspector.ts')>(),
-      createProcessInspector: () => inspector,
+      createProcessInspector: () => {
+        inspectorCreations += 1
+        return inspector
+      },
     }))
     try {
       const { default: IsolatedLocalSubprocessRuntime } = await import('../src/index.ts')
@@ -327,6 +331,15 @@ describe('LocalSubprocessRuntime', () => {
       expect((service as unknown as { terminals: Set<SubprocessTerminalHandle> }).terminals.size).toBe(1)
       exitListener?.({ exitCode: 0 })
       await handle.done
+      await new Promise(resolve => setImmediate(resolve))
+      expect((service as unknown as { terminals: Set<SubprocessTerminalHandle> }).terminals.size).toBe(0)
+
+      const second = await ctx.subprocess.spawnTerminal({
+        argv: ['shell'], cwd: process.cwd(), rows: 24, cols: 80, graceMs: 1,
+      })
+      expect(inspectorCreations).toBe(1)
+      exitListener?.({ exitCode: 0 })
+      await second.done
       await new Promise(resolve => setImmediate(resolve))
       expect((service as unknown as { terminals: Set<SubprocessTerminalHandle> }).terminals.size).toBe(0)
       await fiber.dispose()
@@ -363,7 +376,7 @@ describe('LocalSubprocessRuntime', () => {
         isStdinWaiting: () => false,
         processTree: () => [{ pid: 123, started: 'shell' }, { pid: 124, started: 'child' }],
         processSession: () => [],
-        isAlive: identity => alive.has(identity.pid),
+        isAlive: identity => identity.pid === 123 || alive.has(identity.pid),
         signalGroup: () => {},
         signalProcess: () => {},
       }

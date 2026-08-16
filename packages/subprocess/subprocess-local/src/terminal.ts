@@ -8,6 +8,7 @@ import type {
   SubprocessOutcome,
   SubprocessTerminalForeground,
   SubprocessTerminalHandle,
+  SubprocessTerminalInspectOptions,
   SubprocessTerminalSignal,
 } from '@deepseek-ai/dsh-subprocess'
 import type { ProcessIdentity, ProcessInspector } from './process-inspector.ts'
@@ -80,13 +81,16 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
 
   // Local inspection is synchronous; the seam returns a promise for remote transports.
   // oxlint-disable-next-line typescript/require-await -- Preserve promise rejection semantics at the async provider contract.
-  async inspectForeground(): Promise<SubprocessTerminalForeground | undefined> {
-    this.descendants()
+  async inspectForeground(
+    options?: SubprocessTerminalInspectOptions,
+  ): Promise<SubprocessTerminalForeground | undefined> {
+    const maxObservationAgeMs = options?.maxObservationAgeMs ?? 0
+    this.descendants(maxObservationAgeMs)
     const processGroupId = this.inspector.foregroundPgid(this.pid)
     if (processGroupId === undefined) return undefined
     return {
       processGroupId,
-      inputWaiting: this.inspector.isStdinWaiting(processGroupId),
+      inputWaiting: this.inspector.isStdinWaiting(processGroupId, maxObservationAgeMs),
     }
   }
 
@@ -141,20 +145,21 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
     return members.filter(member => this.inspector.isAlive(member))
   }
 
-  private descendants(): ProcessIdentity[] {
+  private descendants(maxObservationAgeMs = 0): ProcessIdentity[] {
     // Adopt newly scanned members only while the numeric root pid provably
     // still carries the spawned shell's start identity: after the shell dies,
     // a recycled pid's tree and session must not donate an unrelated
     // process's children to this session's signalling. Already-adopted
     // members keep their own start identities, which every signal rechecks.
-    const tree = this.inspector.processTree(this.pid)
+    const tree = this.inspector.processTree(this.pid, maxObservationAgeMs)
     const root = tree.find(member => member.pid === this.pid)
     const rootVerified = this.rootIdentity !== undefined
       && root !== undefined
       && root.started === this.rootIdentity.started
+      && this.inspector.isAlive(this.rootIdentity)
     this.trackedDescendants = this.survivors(this.unionMembers(
       this.trackedDescendants,
-      ...rootVerified ? [tree, this.inspector.processSession(this.pid)] : [],
+      ...rootVerified ? [tree, this.inspector.processSession(this.pid, maxObservationAgeMs)] : [],
     ).filter(member => member.pid !== this.pid))
     return this.trackedDescendants
   }

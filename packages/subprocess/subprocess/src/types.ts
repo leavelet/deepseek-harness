@@ -226,6 +226,12 @@ export interface SubprocessTerminalForeground {
   inputWaiting: boolean
 }
 
+/** Freshness permitted for one terminal foreground observation. */
+export interface SubprocessTerminalInspectOptions {
+  /** Maximum age in milliseconds of provider substrate data; zero requires a fresh observation. */
+  maxObservationAgeMs: number
+}
+
 /**
  * One live terminal process and its owned OS session. Terminal allocation,
  * foreground-group inspection/signalling, and session-tree cleanup are one
@@ -246,9 +252,10 @@ export interface SubprocessTerminalHandle {
   write(data: string): Promise<void>
   /**
    * Inspect the current foreground process group.
+   * @param options - optional bound permitting reuse of a recent substrate observation.
    * @returns its id and input-wait fact, or undefined when no foreground group can be resolved.
    */
-  inspectForeground(): Promise<SubprocessTerminalForeground | undefined>
+  inspectForeground(options?: SubprocessTerminalInspectOptions): Promise<SubprocessTerminalForeground | undefined>
   /**
    * Deliver a signal to the current foreground process group.
    * @param signal - permitted terminal signal.

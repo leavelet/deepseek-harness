@@ -16,6 +16,7 @@ import type {
   SubprocessOutcome,
   SubprocessTerminalForeground,
   SubprocessTerminalHandle,
+  SubprocessTerminalInspectOptions,
   SubprocessTerminalSignal,
   SubprocessTerminalSpawnSpec,
 } from '@deepseek-ai/dsh-subprocess'
@@ -311,7 +312,9 @@ export class E2BTerminalHandle implements SubprocessTerminalHandle {
   }
 
   /** @inheritdoc */
-  inspectForeground(): Promise<SubprocessTerminalForeground | undefined> {
+  inspectForeground(
+    _options?: SubprocessTerminalInspectOptions,
+  ): Promise<SubprocessTerminalForeground | undefined> {
     return this.trackOperation(signal => this.inspectForegroundOnce(signal))
   }
 

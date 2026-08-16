@@ -10,14 +10,14 @@ export interface ProcessIdentity {
   started: string
 }
 
-/** Injectable OS process operations used by one local PTY session. */
+/** Injectable OS process operations shared by local PTY handles. */
 export interface ProcessInspector {
   foregroundPgid(shellPid: number): number | undefined
-  isStdinWaiting(pgid: number): boolean
+  isStdinWaiting(pgid: number, maxObservationAgeMs?: number): boolean
   /** Return the root and its current transitive descendants, children first. */
-  processTree(rootPid: number): ProcessIdentity[]
+  processTree(rootPid: number, maxObservationAgeMs?: number): ProcessIdentity[]
   /** Return current members of one POSIX process session when the platform exposes them. */
-  processSession(sessionId: number): ProcessIdentity[]
+  processSession(sessionId: number, maxObservationAgeMs?: number): ProcessIdentity[]
   /** Return whether the exact identity remains a non-quiescent process. */
   isAlive(identity: ProcessIdentity): boolean
   signalGroup(pgid: number, signal: SubprocessTerminalSignal): void
@@ -33,6 +33,7 @@ export interface ProcessInspectorInternals {
   close(fd: number): void
   exec(file: string, args: string[]): string
   kill(pid: number, signal: NodeJS.Signals): void
+  now(): number
 }
 
 /* v8 ignore start -- thin OS bindings; injected logic is unit-tested and real platform composition exercises them. */
@@ -44,6 +45,7 @@ const DEFAULT_INTERNALS: ProcessInspectorInternals = {
   close: closeSync,
   exec: (file, args) => execFileSync(file, args, { encoding: 'utf8' }),
   kill: (pid, signal) => process.kill(pid, signal),
+  now: () => performance.now(),
 }
 /* v8 ignore stop */
 
@@ -230,9 +232,9 @@ abstract class PosixProcessInspector implements ProcessInspector {
   constructor(protected readonly internals: ProcessInspectorInternals) {}
 
   abstract foregroundPgid(shellPid: number): number | undefined
-  abstract isStdinWaiting(pgid: number): boolean
-  abstract processTree(rootPid: number): ProcessIdentity[]
-  abstract processSession(sessionId: number): ProcessIdentity[]
+  abstract isStdinWaiting(pgid: number, maxObservationAgeMs?: number): boolean
+  abstract processTree(rootPid: number, maxObservationAgeMs?: number): ProcessIdentity[]
+  abstract processSession(sessionId: number, maxObservationAgeMs?: number): ProcessIdentity[]
   abstract isAlive(identity: ProcessIdentity): boolean
 
   signalGroup(pgid: number, signal: SubprocessTerminalSignal): void {
@@ -270,7 +272,51 @@ function processTree(entries: ProcessTreeEntry[], rootPid: number): ProcessIdent
   return result
 }
 
+interface LinuxProcessTable {
+  capturedAt: number
+  byPid: ReadonlyMap<number, ProcStat>
+  byParent: ReadonlyMap<number, readonly ProcStat[]>
+  byProcessGroup: ReadonlyMap<number, readonly ProcStat[]>
+  bySession: ReadonlyMap<number, readonly ProcStat[]>
+}
+
+function indexedProcessTable(capturedAt: number, entries: readonly ProcStat[]): LinuxProcessTable {
+  const byPid = new Map<number, ProcStat>()
+  const byParent = new Map<number, ProcStat[]>()
+  const byProcessGroup = new Map<number, ProcStat[]>()
+  const bySession = new Map<number, ProcStat[]>()
+  const append = (index: Map<number, ProcStat[]>, key: number, entry: ProcStat): void => {
+    const values = index.get(key) ?? []
+    values.push(entry)
+    index.set(key, values)
+  }
+  for (const entry of entries) {
+    byPid.set(entry.pid, entry)
+    append(byParent, entry.parentPid, entry)
+    append(byProcessGroup, entry.pgrp, entry)
+    append(bySession, entry.session, entry)
+  }
+  return { capturedAt, byPid, byParent, byProcessGroup, bySession }
+}
+
+function indexedProcessTree(table: LinuxProcessTable, rootPid: number): ProcessIdentity[] {
+  const root = table.byPid.get(rootPid)
+  if (root === undefined) return []
+  const visited = new Set<number>()
+  const result: ProcessIdentity[] = []
+  const visit = (entry: ProcStat): void => {
+    if (visited.has(entry.pid)) return
+    visited.add(entry.pid)
+    for (const child of table.byParent.get(entry.pid) ?? []) visit(child)
+    result.push({ pid: entry.pid, started: entry.started })
+  }
+  visit(root)
+  return result
+}
+
 class LinuxProcessInspector extends PosixProcessInspector {
+  private processTableSnapshot: LinuxProcessTable | undefined
+
   constructor(
     private readonly arch: NodeJS.Architecture,
     internals: ProcessInspectorInternals,
@@ -283,37 +329,55 @@ class LinuxProcessInspector extends PosixProcessInspector {
     return tpgid !== undefined && tpgid > 0 ? tpgid : undefined
   }
 
-  isStdinWaiting(pgid: number): boolean {
+  isStdinWaiting(pgid: number, maxObservationAgeMs = 0): boolean {
     const table = SYSCALLS[this.arch]
     if (table === undefined) return false
-    for (const pid of numericEntries(this.internals, '/proc')) {
-      if (readLinuxStat(this.internals, pid)?.pgrp !== pgid) continue
-      for (const tid of numericEntries(this.internals, `/proc/${pid}/task`)) {
-        const syscall = readSyscall(this.internals, pid, tid)
-        if (syscall !== undefined && syscallWaitsOnStdin(this.internals, pid, syscall, table)) return true
+    const observation = this.processTable(maxObservationAgeMs)
+    for (const observed of observation.table.byProcessGroup.get(pgid) ?? []) {
+      const current = observation.cached ? readLinuxStat(this.internals, observed.pid) : observed
+      if (current?.started !== observed.started || current.pgrp !== pgid) continue
+      for (const tid of numericEntries(this.internals, `/proc/${observed.pid}/task`)) {
+        const syscall = readSyscall(this.internals, observed.pid, tid)
+        if (syscall !== undefined
+          && syscallWaitsOnStdin(this.internals, observed.pid, syscall, table)) return true
       }
     }
     return false
   }
 
-  processTree(rootPid: number): ProcessIdentity[] {
-    const entries = numericEntries(this.internals, '/proc').flatMap((pid) => {
-      const stat = readLinuxStat(this.internals, pid)
-      return stat === undefined ? [] : [{ pid, parentPid: stat.parentPid, started: stat.started }]
-    })
-    return processTree(entries, rootPid)
+  processTree(rootPid: number, maxObservationAgeMs = 0): ProcessIdentity[] {
+    return indexedProcessTree(this.processTable(maxObservationAgeMs).table, rootPid)
   }
 
-  processSession(sessionId: number): ProcessIdentity[] {
-    return numericEntries(this.internals, '/proc').flatMap((pid) => {
-      const stat = readLinuxStat(this.internals, pid)
-      return stat?.session === sessionId ? [{ pid, started: stat.started }] : []
+  processSession(sessionId: number, maxObservationAgeMs = 0): ProcessIdentity[] {
+    const observation = this.processTable(maxObservationAgeMs)
+    return (observation.table.bySession.get(sessionId) ?? []).flatMap((observed) => {
+      const current = observation.cached ? readLinuxStat(this.internals, observed.pid) : observed
+      return current?.started === observed.started && current.session === sessionId
+        ? [{ pid: observed.pid, started: observed.started }]
+        : []
     })
   }
 
   isAlive(identity: ProcessIdentity): boolean {
     const stat = readLinuxStat(this.internals, identity.pid)
     return stat?.started === identity.started && !/^[ZXx]$/.test(stat.state)
+  }
+
+  private processTable(maxObservationAgeMs: number): { table: LinuxProcessTable; cached: boolean } {
+    const capturedAt = this.internals.now()
+    const previous = this.processTableSnapshot
+    const age = previous === undefined ? Number.POSITIVE_INFINITY : capturedAt - previous.capturedAt
+    if (previous !== undefined && maxObservationAgeMs > 0 && age >= 0 && age <= maxObservationAgeMs) {
+      return { table: previous, cached: true }
+    }
+    const entries = numericEntries(this.internals, '/proc').flatMap((pid) => {
+      const stat = readLinuxStat(this.internals, pid)
+      return stat === undefined ? [] : [stat]
+    })
+    const table = indexedProcessTable(capturedAt, entries)
+    this.processTableSnapshot = table
+    return { table, cached: false }
   }
 
 }
@@ -338,15 +402,15 @@ class MacProcessInspector extends PosixProcessInspector {
     }
   }
 
-  isStdinWaiting(_pgid: number): boolean {
+  isStdinWaiting(_pgid: number, _maxObservationAgeMs = 0): boolean {
     return false
   }
 
-  processTree(rootPid: number): ProcessIdentity[] {
+  processTree(rootPid: number, _maxObservationAgeMs = 0): ProcessIdentity[] {
     return processTree(macProcessTable(this.internals), rootPid)
   }
 
-  processSession(_sessionId: number): ProcessIdentity[] {
+  processSession(_sessionId: number, _maxObservationAgeMs = 0): ProcessIdentity[] {
     return []
   }
 
