@@ -70,7 +70,10 @@ function conversationSeed(): readonly import('@deepseek-ai/dsh-session').Session
   }
   appendTurn(1, FIRST_PROMPT, FIRST_REPLY)
   appendTurn(2, SECOND_PROMPT, SECOND_REPLY)
-  return session.events
+  // This seed owns no timing claim. Wall-clock appends can cross a millisecond
+  // under load and toggle the stats summary's optional LLM-duration segment.
+  const seedTime = Date.now()
+  return session.events.map(event => ({ ...event, time: seedTime }))
 }
 
 /** Record one ready preparation over the first turn using the scoped meter's exact price. */
