@@ -198,6 +198,28 @@ describe('TokenMeter pricing', () => {
     expect(snapshot.nodes).toHaveLength(1)
   })
 
+  it('returns full pressure totals while copying only a requested positional node range', () => {
+    const service = meter()
+    const session = Session.create(SessionId('range-measurement'))
+    for (const text of ['first', 'second', 'third']) {
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+    }
+    const complete = service.measure(session)
+    const range = service.measureRange(session, 1, 2)
+    expect(range).toEqual({
+      ...complete,
+      rangeStart: 1,
+      nodes: complete.nodes.slice(1, 2),
+    })
+    expect(Object.isFrozen(range)).toBe(true)
+    expect(Object.isFrozen(range.nodes)).toBe(true)
+    expect(() => service.measureRange(session, -1, 2)).toThrow(RangeError)
+    expect(() => service.measureRange(session, 2, 4)).toThrow(RangeError)
+  })
+
   it('prices header, tools, and surface when no reusable usage exists', () => {
     const service = meter()
     const session = Session.create(SessionId('heuristic'))

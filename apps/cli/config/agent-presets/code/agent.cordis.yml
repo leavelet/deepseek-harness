@@ -154,6 +154,9 @@
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
 
+    - id: tool-session-context
+      name: '@deepseek-ai/dsh-tool-session-context'
+
     - id: tool-result-pruner
       name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
       config:

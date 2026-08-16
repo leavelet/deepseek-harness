@@ -11,7 +11,7 @@ import type { LlmCallConfig, LlmFailure, ResolvedRetryPolicy } from '@deepseek-a
 import type { AgentCancelCause, Session, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 export type { AgentCancelCause } from '@deepseek-ai/dsh-session'
 import type { Inbox } from './inbox.ts'
-import type { InboxTarget } from './types.ts'
+import type { ContextRunRequest, InboxTarget } from './types.ts'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 declare module '@deepseek-ai/dsh-system-prompt' {
   interface AssembleContext {
@@ -34,8 +34,8 @@ export interface AgentOptions {
 export interface CancelOptions {
   /**
    * Preserve queued and steering inbox items instead of discarding them. The
-   * active turn is still aborted, but un-started and pending work survives for a
-   * later turn and no canceled inbox splice is logged.
+   * active turn is still aborted, but un-started message and context-run work
+   * survives for a later turn and no cancellation record is logged.
    */
   keepInbox?: boolean | undefined
 }
@@ -141,6 +141,22 @@ export interface Agent {
    * @param message - identified injected context and the source that supplied it.
    */
   inject(message: UserMessage): void
+}
+
+/**
+ * Narrow capability implemented by drivers that can start a turn from an
+ * already committed context generation without another user message.
+ */
+export interface ContextRunAgent extends Agent {
+  /**
+   * Request a turn against an already committed replacement generation. The
+   * caller supplies the durable identity so its rewrite record can correlate
+   * with this lifecycle before admission.
+   * @param request - context generation and caller-minted lifecycle identity.
+   * @throws when another context run is pending, the Agent is running, or the
+   * request does not name the current replacement generation.
+   */
+  runFromContext(request: ContextRunRequest): void
 }
 
 declare module '@deepseek-ai/cordis' {

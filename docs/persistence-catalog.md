@@ -96,6 +96,42 @@ Sources: [`packages/core/session/src/types.ts:336`](../packages/core/session/src
 
 ### `agent/*`
 
+<a id="agentcontext-runcancelled--log-only"></a>
+
+#### `agent/context-run/cancelled` — log-only
+
+```ts persistence-catalog
+/** Pending work was discarded or no longer named the current context generation. */
+'agent/context-run/cancelled': {
+  contextRunId: ContextRunId
+  reason: 'cancelled' | 'stale-generation'
+}
+```
+
+Source: [`packages/core/agent/src/types.ts:42`](../packages/core/agent/src/types.ts)
+
+<a id="agentcontext-runclaimed--log-only"></a>
+
+#### `agent/context-run/claimed` — log-only
+
+```ts persistence-catalog
+/** The loop claimed the request inside its owning turn. */
+'agent/context-run/claimed': { contextRunId: ContextRunId; turn: number }
+```
+
+Source: [`packages/core/agent/src/types.ts:40`](../packages/core/agent/src/types.ts)
+
+<a id="agentcontext-runrequested--log-only"></a>
+
+#### `agent/context-run/requested` — log-only
+
+```ts persistence-catalog
+/** A committed context generation requested a model turn without another user message. */
+'agent/context-run/requested': ContextRunRequest
+```
+
+Source: [`packages/core/agent/src/types.ts:38`](../packages/core/agent/src/types.ts)
+
 <a id="agentinboxspliced--log-only"></a>
 
 #### `agent/inbox/spliced` — log-only
@@ -115,7 +151,7 @@ Sources: [`packages/core/session/src/types.ts:336`](../packages/core/session/src
 }
 ```
 
-Source: [`packages/core/agent/src/types.ts:19`](../packages/core/agent/src/types.ts)
+Source: [`packages/core/agent/src/types.ts:30`](../packages/core/agent/src/types.ts)
 
 ### `agent-preset/*`
 
@@ -289,10 +325,102 @@ Source: [`packages/interaction/commands/src/types.ts:88`](../packages/interactio
  * Marks the end of a compaction — log-only, releases the lock. Its owner
  * matches `compaction/start`; `error` records an unsuccessful attempt.
  */
-'compaction/end': { compactionId: CompactionId; sourceCommandId?: CommandId; turn: number | null; error?: string }
+'compaction/end': {
+  compactionId: CompactionId
+  sourceCommandId?: CommandId
+  preparationId?: CompactionPreparationId
+  turn: number | null
+  error?: string
+}
 ```
 
-Source: [`packages/compaction/compaction/src/types.ts:71`](../packages/compaction/compaction/src/types.ts)
+Source: [`packages/compaction/compaction/src/types.ts:131`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationcall--log-only"></a>
+
+#### `compaction/preparation/call` — log-only
+
+```ts persistence-catalog
+/** One completed map or reduction call in a durable preparation. */
+'compaction/preparation/call': {
+  preparationId: CompactionPreparationId
+  call: CompactionPreparationCall
+}
+```
+
+Source: [`packages/compaction/compaction/src/types.ts:158`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationdiscarded--log-only"></a>
+
+#### `compaction/preparation/discarded` — log-only
+
+```ts persistence-catalog
+/** Review discarded a ready or failed preparation without changing the surface. */
+'compaction/preparation/discarded': {
+  preparationId: CompactionPreparationId
+}
+```
+
+Source: [`packages/compaction/compaction/src/types.ts:180`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationedited--log-only"></a>
+
+#### `compaction/preparation/edited` — log-only
+
+```ts persistence-catalog
+/** Review-time summary replacement; the latest edit is the commit candidate. */
+'compaction/preparation/edited': {
+  preparationId: CompactionPreparationId
+  summary: ContentBlock[]
+  source: 'human' | 'model'
+}
+```
+
+Types: [ContentBlock](subsystems/core.md)
+
+Source: [`packages/compaction/compaction/src/types.ts:169`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationfailed--log-only"></a>
+
+#### `compaction/preparation/failed` — log-only
+
+```ts persistence-catalog
+/** Terminal preparation failure before surface mutation. */
+'compaction/preparation/failed': {
+  preparationId: CompactionPreparationId
+  error: string
+}
+```
+
+Source: [`packages/compaction/compaction/src/types.ts:175`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationready--log-only"></a>
+
+#### `compaction/preparation/ready` — log-only
+
+```ts persistence-catalog
+/** Generated summary and deterministic chunk plan ready for review. */
+'compaction/preparation/ready': {
+  preparationId: CompactionPreparationId
+  chunks: CompactionPreparationChunk[]
+  summary: ContentBlock[]
+}
+```
+
+Types: [ContentBlock](subsystems/core.md)
+
+Source: [`packages/compaction/compaction/src/types.ts:163`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpreparationrequested--log-only"></a>
+
+#### `compaction/preparation/requested` — log-only
+
+```ts persistence-catalog
+/** Durable range selection recorded before any preparation provider call. */
+'compaction/preparation/requested': CompactionPreparationRequest
+```
+
+Source: [`packages/compaction/compaction/src/types.ts:156`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionprune--log-only"></a>
 
@@ -318,7 +446,7 @@ Source: [`packages/compaction/compaction/src/types.ts:71`](../packages/compactio
 }
 ```
 
-Source: [`packages/compaction/compaction/src/types.ts:81`](../packages/compaction/compaction/src/types.ts)
+Source: [`packages/compaction/compaction/src/types.ts:147`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionstart--log-only"></a>
 
@@ -330,10 +458,15 @@ Source: [`packages/compaction/compaction/src/types.ts:81`](../packages/compactio
  * `compaction/end`. A numbered owner is strictly enclosed by that open turn;
  * `null` identifies a standalone manual transaction between turns.
  */
-'compaction/start': { compactionId: CompactionId; sourceCommandId?: CommandId; turn: number | null }
+'compaction/start': {
+  compactionId: CompactionId
+  sourceCommandId?: CommandId
+  preparationId?: CompactionPreparationId
+  turn: number | null
+}
 ```
 
-Source: [`packages/compaction/compaction/src/types.ts:23`](../packages/compaction/compaction/src/types.ts)
+Source: [`packages/compaction/compaction/src/types.ts:76`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionsummary--log-only"></a>
 
@@ -352,6 +485,8 @@ Source: [`packages/compaction/compaction/src/types.ts:23`](../packages/compactio
 'compaction/summary': {
   compactionId: CompactionId
   sourceCommandId?: CommandId
+  preparationId?: CompactionPreparationId
+  summarySource?: 'generated' | 'human' | 'model'
   summary: ContentBlock[]
   shadowedRange: { start: number; end: number }
   shadowedSeqs: number[]
@@ -387,7 +522,28 @@ Source: [`packages/compaction/compaction/src/types.ts:23`](../packages/compactio
 
 Types: [ContentBlock](subsystems/core.md) · [TokenUsage](subsystems/llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/types.ts:33`](../packages/compaction/compaction/src/types.ts)
+Source: [`packages/compaction/compaction/src/types.ts:91`](../packages/compaction/compaction/src/types.ts)
+
+### `context/*`
+
+<a id="contextrewrite--log-only"></a>
+
+#### `context/rewrite` — log-only
+
+```ts persistence-catalog
+/** Committed same-Session context replacement and its exact removed surface nodes. */
+'context/rewrite': {
+  rewriteId: ContextRewriteId
+  mode: ContextRewriteMode
+  replacementSeq: number
+  shadowedRange: { start: number; end: number }
+  shadowedSeqs: number[]
+  shadowedTokenCount: number
+  contextRunId?: ContextRunId
+}
+```
+
+Source: [`packages/session/session-context/src/types.ts:216`](../packages/session/session-context/src/types.ts)
 
 ### `feedback/*`
 

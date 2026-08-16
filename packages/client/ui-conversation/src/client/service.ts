@@ -56,6 +56,11 @@ export interface IConversation {
    * @returns completion of the page pull.
    */
   loadOlder(): Promise<void>
+  /**
+   * Select one registered conversation view in the caller's Session scope.
+   * @param viewId - registration id from the conversation view ring.
+   */
+  selectView(viewId: string): void
 }
 
 /** Create one browser-only draft descriptor; only its id enters input state. */
@@ -97,6 +102,7 @@ export class ConversationController extends Service implements IConversation {
   private readonly imageUrls = new Map<string, ImageUrlEntry>()
   private readonly imageGenerations = new Map<SessionId, number>()
   private readonly createdImageUrls = new Set<string>()
+  private readonly viewSelections = new Map<SessionId, (viewId: string) => void>()
   private disposed = false
 
   /**
@@ -117,6 +123,7 @@ export class ConversationController extends Service implements IConversation {
       this.draftAttachments.clear()
       this.imageUrls.clear()
       this.imageGenerations.clear()
+      this.viewSelections.clear()
     }, 'conversation attachment URL cache')
   }
 
@@ -285,6 +292,28 @@ export class ConversationController extends Service implements IConversation {
   /** Pull one older history page for the scoped Session. */
   async loadOlder(): Promise<void> {
     await this.scopedSession('loadOlder').loadOlder()
+  }
+
+  /**
+   * Select one conversation view through the caller's Session scope.
+   * @param viewId - registration id from the conversation view ring.
+   */
+  selectView(viewId: string): void {
+    const sessionId = this.scopeId('selectView')
+    const select = this.viewSelections.get(sessionId)
+    if (select === undefined) {
+      throw new Error(`conversation.selectView: session "${sessionId}" has no mounted view selector`)
+    }
+    select(viewId)
+  }
+
+  /**
+   * Adopt the current per-session store action used by optional view plugins.
+   * @param sessionId - Session whose view store owns the action.
+   * @param select - bound action that updates the active registration id.
+   */
+  attachViewSelection(sessionId: SessionId, select: (viewId: string) => void): void {
+    this.viewSelections.set(sessionId, select)
   }
 
   /** Resolve the caller scope's session face or throw on root contexts. */

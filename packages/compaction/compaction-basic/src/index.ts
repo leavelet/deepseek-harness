@@ -7,7 +7,13 @@
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+import type {
+  CompactionPreparation,
+  CompactionPreparationProgress,
+  CompactionPreparationRequest,
+  CompactionResult,
+  CompactionTrigger,
+} from '@deepseek-ai/dsh-compaction'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, assertNever } from '@deepseek-ai/dsh-llm'
@@ -24,9 +30,11 @@ import {
 } from './config.ts'
 import {
   assertNoActiveCompaction,
+  commitPreparedSurfaceRegion,
   compactSurfaceRegion,
   selectCompactableRange,
 } from './region.ts'
+import { prepareSurfaceRegion } from './preparation.ts'
 import { summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type {
@@ -78,6 +86,8 @@ const summarizationModelSchema = z.string()
 const maxTokensSchema = z.number().step(1).min(1)
 const compactionRetriesSchema = z.number().step(1).min(0)
 const maxOverflowRetriesSchema = z.number().step(1).min(0)
+const preparationChunkTokensSchema = z.number().step(1).min(1)
+const preparationConcurrencySchema = z.number().step(1).min(1)
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   provider: z.string().required(),
@@ -90,6 +100,8 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  preparationChunkTokens: preparationChunkTokensSchema,
+  preparationConcurrency: preparationConcurrencySchema,
 })
 
 /**
@@ -112,6 +124,8 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
+    preparationChunkTokens: preparationChunkTokensSchema,
+    preparationConcurrency: preparationConcurrencySchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
   })
@@ -414,6 +428,68 @@ export class BasicCompactionEngine extends CompactionEngine {
       throw new ManualCompactionError(
         'busy',
         'manual compaction requires an idle agent with no waking queued work',
+        { cause: error },
+      )
+    }
+  }
+
+  /** Prepare one reviewed range without changing its current surface membership. */
+  override prepareRegion(
+    request: CompactionPreparationRequest,
+    agent: Agent,
+    signal: AbortSignal,
+    onProgress: (progress: CompactionPreparationProgress) => Promise<void>,
+  ): Promise<CompactionPreparation> {
+    const target = conversationTarget(agent)
+    const policy = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
+    return prepareSurfaceRegion({
+      meter: this.ctx.tokenMeter,
+      chunkTokens: policy.preparationChunkTokens,
+      concurrency: policy.preparationConcurrency,
+      summarize: (input, owner, abort) => this.summarize(input, owner, abort),
+    }, request, agent, signal, onProgress)
+  }
+
+  /** Commit one reviewed preparation through short idle maintenance and flush it. */
+  override commitPrepared(
+    preparation: CompactionPreparation,
+    summary: readonly import('@deepseek-ai/dsh-llm').ContentBlock[],
+    source: 'generated' | 'human' | 'model',
+    admission: 'idle' | 'current-turn',
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<CompactionResult> {
+    signal.throwIfAborted()
+    if (admission === 'current-turn') {
+      return commitPreparedSurfaceRegion(
+        this.regionDependencies(),
+        preparation,
+        summary,
+        source,
+        'current-turn',
+        agent,
+        signal,
+      )
+    }
+    try {
+      return agent.runMaintenance(async (agentSignal) => {
+        const operationSignal = AbortSignal.any([agentSignal, signal])
+        operationSignal.throwIfAborted()
+        return commitPreparedSurfaceRegion(
+          this.regionDependencies(),
+          preparation,
+          summary,
+          source,
+          null,
+          agent,
+          operationSignal,
+          async () => { await this.ctx.sessions.flush(agent.session) },
+        )
+      })
+    } catch (error: unknown) {
+      throw new ManualCompactionError(
+        'busy',
+        'prepared compaction requires an idle agent with no waking queued work',
         { cause: error },
       )
     }

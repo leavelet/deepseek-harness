@@ -201,6 +201,7 @@ describe('open', () => {
       endTime: 1_700_000_000_015,
     })
     expect(snapshot.turnEnds.get(3)).toBe(15)
+    expect(snapshot.surfaceRevision).toBe(13)
   })
 
   it('is idempotent: concurrent opens share one history call, reopening when open is a no-op', async () => {
@@ -275,6 +276,27 @@ describe('live event path', () => {
     const snapshot = session.getSnapshot()
     expect(chatSeqs(snapshot)).toEqual([0, 1])
     expect(snapshot.composerPhase).toBe('blank')
+  })
+
+  it('changes surfaceRevision only for surface-bearing history or live events', async () => {
+    const { session } = await opened()
+    expect(session.getSnapshot().surfaceRevision).toBe(3)
+
+    session.handleMuxEnvelope('log-only' as never, {
+      type: 'session/event',
+      sessionId: SID,
+      event: ev.commandRun(6, 'context-log-only', 'noop'),
+    })
+    await Promise.resolve()
+    expect(session.getSnapshot().surfaceRevision).toBe(3)
+
+    session.handleMuxEnvelope('surface' as never, {
+      type: 'session/event',
+      sessionId: SID,
+      event: ev.user(7, 'new context'),
+    })
+    await Promise.resolve()
+    expect(session.getSnapshot().surfaceRevision).toBe(7)
   })
 
   it('activates a fresh conversation for a command-input View Node without opening a model turn', async () => {

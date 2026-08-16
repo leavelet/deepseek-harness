@@ -24,6 +24,10 @@ export interface CompactionPolicyConfig {
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /** Maximum estimated input tokens in one range-preparation map/reduce call. Defaults to `48000`. */
+  preparationChunkTokens?: number
+  /** Maximum concurrent range-preparation provider calls. Defaults to `2`. */
+  preparationConcurrency?: number
 }
 
 /** Exact provider/model override merged over the default compaction policy. */
@@ -55,6 +59,8 @@ interface ResolvedPolicyFields {
   readonly maxTokens: number
   readonly compactionRetries: number
   readonly maxOverflowRetries: number
+  readonly preparationChunkTokens: number
+  readonly preparationConcurrency: number
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */

@@ -32,6 +32,8 @@ const POLICY_CONFIG_KEYS = [
   'maxTokens',
   'compactionRetries',
   'maxOverflowRetries',
+  'preparationChunkTokens',
+  'preparationConcurrency',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -75,10 +77,18 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO })
   validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
   const modelPolicies = resolveModelPolicies(config.modelPolicies)
+  const maxTokens = config.maxTokens ?? 8192
+  const preparationChunkTokens = config.preparationChunkTokens ?? 48_000
+  validatePreparationBudget(maxTokens, preparationChunkTokens, 'BasicCompactionConfig')
   for (const [index, policy] of modelPolicies.entries()) {
     validateRatioRetention(
       policy.thresholdRatio ?? thresholdRatio,
       resolveRetention(policy, retention),
+      `BasicCompactionConfig: modelPolicies[${index}]`,
+    )
+    validatePreparationBudget(
+      policy.maxTokens ?? maxTokens,
+      policy.preparationChunkTokens ?? preparationChunkTokens,
       `BasicCompactionConfig: modelPolicies[${index}]`,
     )
   }
@@ -88,12 +98,23 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     ...retention,
     summarizationProvider: config.summarizationProvider ?? '',
     summarizationModel: config.summarizationModel ?? '',
-    maxTokens: config.maxTokens ?? 8192,
+    maxTokens,
     compactionRetries: config.compactionRetries ?? 1,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
+    preparationChunkTokens,
+    preparationConcurrency: config.preparationConcurrency ?? 2,
     modelPolicies,
     auto: config.auto ?? true,
   })
+}
+
+/** Ensure reducer inputs can combine more than one maximum-size output. */
+function validatePreparationBudget(maxTokens: number, chunkTokens: number, name: string): void {
+  if (chunkTokens <= maxTokens) {
+    throw new Error(
+      `${name}: preparationChunkTokens (${chunkTokens}) must be greater than maxTokens (${maxTokens})`,
+    )
+  }
 }
 
 /**
@@ -121,6 +142,8 @@ export function resolveTargetPolicy(
     maxTokens: override?.maxTokens ?? config.maxTokens,
     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
+    preparationChunkTokens: override?.preparationChunkTokens ?? config.preparationChunkTokens,
+    preparationConcurrency: override?.preparationConcurrency ?? config.preparationConcurrency,
   })
 }
 
@@ -163,6 +186,8 @@ export function resolveCompactSpec(
     maxTokens: policy.maxTokens,
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
+    preparationChunkTokens: policy.preparationChunkTokens,
+    preparationConcurrency: policy.preparationConcurrency,
   })
 }
 
@@ -234,6 +259,8 @@ function validatePolicy(
   const maxTokens = config.maxTokens
   const compactionRetries = config.compactionRetries
   const maxOverflowRetries = config.maxOverflowRetries
+  const preparationChunkTokens = config.preparationChunkTokens
+  const preparationConcurrency = config.preparationConcurrency
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
   if (retainTokens !== undefined) assertNonNegativeInteger(`${name}.retainTokens`, retainTokens)
@@ -246,6 +273,12 @@ function validatePolicy(
   }
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
+  }
+  if (preparationChunkTokens !== undefined) {
+    assertPositiveInteger(`${name}.preparationChunkTokens`, preparationChunkTokens)
+  }
+  if (preparationConcurrency !== undefined) {
+    assertPositiveInteger(`${name}.preparationConcurrency`, preparationConcurrency)
   }
 
   validateSummarizationPair(config, name)

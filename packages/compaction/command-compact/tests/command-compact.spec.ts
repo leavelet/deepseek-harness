@@ -46,6 +46,14 @@ class StubCompactionEngine extends CompactionEngine {
     return Promise.resolve(RESULT)
   }
 
+  override prepareRegion(): Promise<never> {
+    return Promise.reject(new Error('not used by command-compact tests'))
+  }
+
+  override commitPrepared(): Promise<CompactionResult> {
+    return Promise.resolve(RESULT)
+  }
+
   override compactNow(
     agent: ManualCompactAgentContext,
     signal: AbortSignal,

@@ -1,0 +1,122 @@
+.selectionSummary {
+  margin-bottom: 12px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.briefLabel,
+.briefLabel span {
+  display: block;
+}
+
+.briefLabel span {
+  margin-bottom: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.briefLabel textarea,
+.summary {
+  box-sizing: border-box;
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 9px;
+  background: var(--dsw-specific-input-major);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  line-height: 1.55;
+}
+
+.briefLabel textarea {
+  min-height: 100px;
+  padding: 10px;
+}
+
+.review {
+  margin: 12px 22px 0;
+  padding: 12px;
+  border: 1px solid var(--dsw-alias-state-business-tertiary);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.reviewHeader,
+.reviewTitle,
+.reviewActions,
+.commitRow {
+  display: flex;
+  align-items: center;
+}
+
+.reviewHeader {
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.reviewTitle,
+.reviewActions,
+.commitRow {
+  gap: 8px;
+}
+
+.review h2 {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.review p {
+  margin: 3px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.summary {
+  min-height: 180px;
+  margin-top: 12px;
+  padding: 11px;
+}
+
+.briefLabel textarea:focus-visible,
+.summary:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+
+.failure,
+.pending {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.failure {
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.pending {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.commitRow {
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+@media (max-width: 560px) {
+  .review {
+    margin-right: 14px;
+    margin-left: 14px;
+  }
+
+  .reviewHeader {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

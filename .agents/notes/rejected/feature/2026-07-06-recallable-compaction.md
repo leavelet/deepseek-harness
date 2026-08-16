@@ -1,6 +1,6 @@
 # Agent Note: Recallable compaction — index checkpoints, a state checkpoint, and in-session history recall
 
-Status: proposed
+Status: rejected — superseded by unified Session context generations and backend-independent checkpoint recall
 
 English | [中文](2026-07-06-recallable-compaction.zh.md)
 
@@ -13,6 +13,8 @@ The root cause is one artifact playing two conflicting roles. An **index** wants
 No mainstream coding harness gives the model in-loop recall, and none of the surveyed implementations makes compaction prefix-cache-aware. An event-sourced session — originals durable, seq-addressable, replay-exact — is the natural substrate for both.
 
 ## Proposal
+
+This proposal is rejected in favor of the backend-independent provenance and bounded recall in the [implemented Session context-management decision](../../implemented/feature/2026-08-16-session-context-management.md). The rejected design remains active as a guardrail against coupling recall to a second retention algorithm and permanently adding an index-stub directory to every request.
 
 Split the checkpoint into two classes and make shadowed history reachable.
 

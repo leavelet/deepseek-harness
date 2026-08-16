@@ -8,13 +8,15 @@
 
 ## `compaction/*` 会话事件
 
-压缩通过声明合并为 [`SessionEventMap`](session.md) 扩展三种事件类型。三者都**仅写入日志**——它们记录锁、摘要、选中范围、被遮蔽事件 seq、token 数以及模型调用，绝不进入 surface。这里有意不扩展 `SurfaceEventType`（只有产生消息的事件才到达模型），因此摘要本身承载在另一条带有 `surfaceOp: { op: 'replace', start, end }` 的 `user/message` 上——这是摘要压缩执行的唯一 surface 变更。[Agent Note](../../.agents/notes/implemented/feature/2026-06-18-compaction-capability-seam.md) 负责复用 `user/message` 的决策依据。
+压缩通过声明合并为 [`SessionEventMap`](session.md) 扩展锁、摘要、剪枝和可评审 preparation 事件类型。每条 `compaction/*` 记录都**仅写入日志**：这里有意不扩展 `SurfaceEventType`，因此成功摘要仍通过另一条替换 `user/message` 进入模型 surface。[Agent Note](../../.agents/notes/implemented/feature/2026-06-18-compaction-capability-seam.md) 负责复用 `user/message` 的决策依据。
 
-| 事件 | 载荷 | 作用 |
-|---|---|---|
-| `compaction/start` | `{ turn }` | 获取日志记录的锁；数字标识尚未结束的自动轮次，`null` 标识独立手动尝试 |
-| `compaction/summary` | `{ summary, rawOutput?, llmStreamCall?, shadowedRange, shadowedSeqs, shadowedTokenCount, provider, model, maxTokens?, usage? }` | 安全摘要投影、可选的完整提供方输出与 usage、生成结果时恰好通过此上下文的 `ctx.llm.stream()` 发起一次调用所带的 `llmStreamCall: true` 标记（此时必须提供完整的 `rawOutput`）、被遮蔽的 surface 边界对（`start`/`end` seq——位置跨度，而非数值区间）、按 surface 顺序排列的被遮蔽 seq、估算 token 数，以及摘要调用的 envelope（`provider`、`model`，若有生成上限则还包括该上限）——写入日志后，该一次性请求可由日志 + 代码重建（见可重建性 Agent Note）；未带标记的 `rawOutput` 并不能判定调用路径 |
-| `compaction/end` | `{ turn, error? }` | 使用相同的数字或 `null` 归属值释放锁（`error` 记录失败尝试） |
+| 事件族 | 作用 |
+|---|---|
+| `compaction/start`、`compaction/summary`、`compaction/end` | 标准锁 bracket、安全摘要与调用 envelope、准确被遮蔽成员和价格，以及成功或失败闭合。可选 `preparationId` 关联评审提交。 |
+| `compaction/prune` | 紧邻一次无模型工具结果替换之前的 shadow price。 |
+| `compaction/preparation/requested` | 稳定所选 span 端点、成员、digest、token 价格、单元数和可选保留说明。 |
+| `compaction/preparation/call` | 一次完成的 map 或 reduce 提供方调用，包括摘要、路由、用量和来源分片索引。 |
+| `compaction/preparation/ready`、`edited`、`failed`、`discarded` | 生成的分片计划与摘要、最新评审编辑、终态 preparation 失败或评审丢弃。 |
 
 锁括住**整个**操作：先追加 `compaction/start`，然后执行摘要生成、写入 `compaction/summary` 记录与 `user/message` 替换，最后才追加 `compaction/end`。最后释放锁意味着操作中途崩溃会表现为可检测的遗留锁（有 `compaction/start` 而无匹配的 `compaction/end`），而非一个虚假声称压缩已完成的 `compaction/end`。
 
@@ -57,6 +59,65 @@ interface CompactionResult {
 }
 ```
 
+## 可评审 preparation 类型
+
+```ts type-equiv
+/** Stable selected-span facts recorded before range summarization starts. */
+interface CompactionPreparationRequest {
+  preparationId: CompactionPreparationId
+  start: number
+  end: number
+  shadowedSeqs: number[]
+  shadowedDigest: string
+  shadowedTokenCount: number
+  unitCount: number
+  preservationBrief?: string
+}
+```
+
+```ts type-equiv
+/** One deterministic map input or reducer input in a range preparation. */
+interface CompactionPreparationChunk {
+  index: number
+  stage: 'map' | 'reduce'
+  startSeq: number
+  endSeq: number
+  part: number
+  parts: number
+  estimatedTokens: number
+  inputDigest: string
+}
+```
+
+```ts type-equiv
+/** One completed summarizer call, recorded independently of its completion order. */
+type CompactionPreparationCall = {
+  index: number
+  stage: 'map' | 'reduce'
+  chunkIndexes: number[]
+  summary: ContentBlock[]
+  provider: string
+  model: string
+  maxTokens?: number
+  usage?: TokenUsage
+} & (
+  | { rawOutput: ContentBlock[]; llmStreamCall: true }
+  | { rawOutput?: ContentBlock[]; llmStreamCall?: never }
+)
+```
+
+```ts type-equiv
+/** Complete generated preparation ready for review or a revalidated commit. */
+interface CompactionPreparation {
+  request: CompactionPreparationRequest
+  chunks: CompactionPreparationChunk[]
+  calls: CompactionPreparationCall[]
+  summary: ContentBlock[]
+}
+```
+
+Preparation 是持久评审状态，而不是 surface 变更。调用方会在提供方工作前记录 `requested`，记录每次 `call`，再记录 `ready`；编辑只会替换评审候选。Commit 会重新校验请求，并使用普通 bracket。
+
 ## 服务
 
 自动调用方会说明策略为何运行；实现可以比普通压力更激进地处理已确认的溢出。
@@ -66,7 +127,9 @@ interface CompactionResult {
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` 暴露 `compactIfNeeded(agent, trigger, signal)` 以执行自动 `pressure` 或 `context-overflow` 策略，暴露 `compactNow(agent, signal)` 以便即使未达到压力也对空闲会话进行一次有效缩减，还针对显式、两端均包含的 surface 范围暴露 `compactRegion(...)`。`compactNow()` 作为轮次之间的 agent maintenance 运行；没有有效范围时返回 `null` 且不写入；在摘要前记录独立的 `turn: null` 标记对，并在后续排队提示词能够从新表层派生前 flush 已闭合尝试。每个后端都使用 `compactCheckpointSource(compactionId, sourceCommandId?)` 创建替换用 `user/message` 的源；client 与 wire 消费方从无 Cordis 的 `@deepseek-ai/dsh-compaction/checkpoint` 子路径导入该构造函数、`CompactionCheckpointSource` 和 `isCompactCheckpointSource()`，包根则为 host 消费方重新导出它们。必填的事务身份会关联替换检查点，而该判定函数使检查点识别不依赖任一特定后端。实现必须把传入的 signal 转发给摘要流程。该 seam 不拥有计价 API：单例 [`ctx.tokenMeter`](token-meter.md) 直接拥有估算与回放，而 `dsh-compaction-basic` 拥有保留策略、事件排序、按路由执行的摘要调用及其配置。
+`CompactionEngine` 暴露自动 `compactIfNeeded`、空闲 `compactNow`、显式 `compactRegion`、只读 `prepareRegion` 与重新校验的 `commitPrepared`。`compactNow()` 在轮次之间作为 agent maintenance 运行并写入独立 `turn: null` bracket。`commitPrepared()` 接受空闲准入或调用方已经打开的轮次。每个后端都使用 `compactCheckpointSource()` 创建替换消息来源。实现会把取消转发给提供方工作。该 seam 不拥有计价 API：[`ctx.tokenMeter`](token-meter.md) 负责估算与位置范围，`dsh-compaction-basic` 负责保留、事件顺序、map/reduce 摘要及配置。
+
+提供方会向 `ctx.compactions` 注册；`CompactionDirectory.resolve(agent)` 选择准确 Agent 作用域提供方，否则使用进程 fallback。这样 Session Context 会通过 Agent preset 挂载的提供方提交，而不是假设存在某个根实现。
 
 预期的手动失败使用 `ManualCompactionErrorCode`：
 
@@ -188,11 +251,63 @@ abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sour
  * @returns the appended event seqs, summary, replaced range, and token accounting.
  */
 abstract compactRegion( start: number, end: number, agent: CompactionAgentContext, signal?: AbortSignal, ): Promise<CompactionResult>
+
+/**
+ * Summarize one stable selected range without changing the Session surface.
+ * The caller records the request before invoking this method and durably
+ * records every progress item before review begins.
+ * @param request - exact selected span, pricing, digest, and optional preservation brief.
+ * @param agent - Agent whose scoped provider and Session own the preparation.
+ * @param signal - cancellation forwarded to every provider call.
+ * @param onProgress - called after each successful map or reduction call.
+ * @returns deterministic chunks, every call result, and the final generated summary.
+ */
+abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>
+
+/**
+ * Commit one reviewed preparation through short idle maintenance.
+ * Implementations revalidate exact selected membership, digest, balance,
+ * token price, and summary shrink before appending the standard bracket.
+ * @param preparation - generated preparation and provider-call facts.
+ * @param summary - reviewed final summary blocks.
+ * @param source - whether generated output or a human/model edit is committed.
+ * @param admission - idle human maintenance or the caller's already-open model turn.
+ * @param agent - idle Agent whose Session is mutated.
+ * @param signal - cancellation for admission and persistence work.
+ * @returns the committed standard compaction result.
+ */
+abstract commitPrepared( preparation: CompactionPreparation, summary: readonly import('@deepseek-ai/dsh-llm').ContentBlock[], source: 'generated' | 'human' | 'model', admission: 'idle' | 'current-turn', agent: ManualCompactAgentContext, signal: AbortSignal, ): Promise<CompactionResult>
 ```
 
-Types: [CommandId](commands.md)
+Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:96`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:109`](../../packages/compaction/compaction/src/index.ts)
+
+<a id="ctxcompactions--compactiondirectory"></a>
+
+### `ctx.compactions` — `CompactionDirectory`
+
+Global fallback plus per-Agent providers contributed by isolated presets.
+
+```ts cordis-catalog
+/**
+ * Register one provider for an isolated Agent or as the process fallback.
+ * @param provider - compaction implementation contributed by one composition.
+ * @param agent - owning Agent when the provider lives in an Agent preset.
+ * @returns disposer removing only this exact registration.
+ */
+register(provider: CompactionEngine, agent?: CompactionAgentContext): () => void
+
+/**
+ * Resolve the provider selected by one Agent's composition.
+ * @param agent - target Agent.
+ * @returns the Agent provider, otherwise the global fallback.
+ * @throws when neither composition supplied a provider.
+ */
+resolve(agent: CompactionAgentContext): CompactionEngine
+```
+
+Source: [`packages/compaction/compaction/src/directory.ts:13`](../../packages/compaction/compaction/src/directory.ts)
 
 <a id="ctxtoolresultpruner--toolresultpruner"></a>
 

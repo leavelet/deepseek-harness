@@ -325,6 +325,8 @@ interface SessionSurface {
   readonly nodes: readonly number[]
   /** Monotonic count of committed positional replacements. */
   readonly replaceGeneration: number
+  /** Seq of the replacement that created the current generation, or null before the first replacement. */
+  readonly generationSeq: number | null
 }
 ```
 
@@ -353,6 +355,8 @@ interface SurfaceFoldResult {
   nodes: number[]
   /** Replacement operations in event order. */
   replacements: SurfaceFoldReplacement[]
+  /** Seq of the replacement that created the current surface generation, or null for the initial generation. */
+  generationSeq: number | null
 }
 ```
 
@@ -452,6 +456,29 @@ interface SessionLogCut {
    * @returns a frozen array containing only the selected events.
    */
   materialize(from?: number, to?: number): readonly SessionEvent[]
+}
+```
+
+### `SessionSurfaceCut` — 稳定 Context 成员关系及其日志前缀
+
+`Session.readSurface()` 会捕获当前模型可见成员关系，以及包含这些成员的准确不可变日志前缀。捕获只复制表层 seq 列表；下一次追加前，重复读取会复用同一 cut。
+
+```ts type-equiv
+/**
+ * Immutable current-surface snapshot captured with the exact Session log prefix
+ * that produced it. Later appends do not extend the log reader or node list.
+ */
+interface SessionSurfaceCut {
+  /** Stable logical log prefix containing every referenced surface node. */
+  readonly log: SessionLogCut
+  /** Number of logical events visible through {@link log}. */
+  readonly logRevision: number
+  /** Surface replacement generation at capture time. */
+  readonly replaceGeneration: number
+  /** Seq of the replacement that created this generation, or null for the initial generation. */
+  readonly generationSeq: number | null
+  /** Current surface event sequences in model-visible positional order. */
+  readonly nodes: readonly number[]
 }
 ```
 
@@ -562,6 +589,13 @@ declare class Session {
    * @returns an immutable point/range reader that does not grow after append.
    */
   readLog(): SessionLogCut;
+  /**
+   * Capture the current model-visible surface and the exact immutable log cut
+   * that contains it. Capturing copies only the surface seq list, not the
+   * logical event log, and repeated reads reuse one snapshot until append.
+   * @returns a stable surface and log snapshot that does not grow later.
+   */
+  readSurface(): SessionSurfaceCut;
   /**
    * An immutable snapshot of the append-only event log. The snapshot is reused
    * until the next append; a previously returned array does not grow later.
@@ -892,7 +926,7 @@ fork(source: SessionForkSource, boundary?: number, childSessionId?: SessionId): 
 
 Types: [CreateSessionOptions](persistence.md) · [PrepareSessionOptions](persistence.md) · [SessionId](core.md)
 
-Source: [`packages/core/session/src/index.ts:1344`](../../packages/core/session/src/index.ts)
+Source: [`packages/core/session/src/index.ts:1385`](../../packages/core/session/src/index.ts)
 
 <a id="session-events"></a>
 

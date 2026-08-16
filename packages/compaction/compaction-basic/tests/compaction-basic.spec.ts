@@ -86,6 +86,7 @@ function agent(session: Session, model?: string): Agent {
 
 /** Flatten every text fragment the summarizer received, recursing tool-result blocks. */
 function summarizedText(input: SummarizationInput): string {
+  if (input.kind === 'range') return input.document
   const collect = (blocks: readonly ContentBlock[]): string =>
     blocks.map(block =>
       block.type === 'text' ? block.text
@@ -296,6 +297,8 @@ describe('compact configuration and defaults', () => {
       maxTokens: 8192,
       compactionRetries: 1,
       maxOverflowRetries: 1,
+      preparationChunkTokens: 48_000,
+      preparationConcurrency: 2,
       modelPolicies: [],
       auto: true,
     })
@@ -891,6 +894,7 @@ describe('compaction region transaction', () => {
     await compact.compactRegion(nodes[0]!, nodes[1]!, agent(session, MODEL), SIGNAL)
 
     const { input } = compact.calls[0]!
+    if (input.kind === 'range') throw new Error('expected prefix summarization input')
     expect(input.system).toBe('CONVERSATION SYSTEM')
     expect(input.tools).toEqual(tools)
     expect(summarizedText(input)).toContain('fixture user 1')

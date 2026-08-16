@@ -17,8 +17,8 @@ export type TokenMeasurementBaseline =
   | { readonly kind: 'estimated'; readonly tokens: number }
   | { readonly kind: 'usage'; readonly tokens: number; readonly usage: Readonly<TokenUsage> }
 
-/** Detached immutable request-pressure and surface snapshot at one consumed log revision. */
-export interface TokenMeasurement {
+/** Request-pressure totals shared by complete and positional-range measurements. */
+export interface TokenMeasurementTotals {
   /** Number of durable events consumed; equal to the next unread event seq. */
   readonly logRevision: number
   /** Provider or heuristic anchor used for this measurement. */
@@ -29,7 +29,19 @@ export interface TokenMeasurement {
   readonly totalTokens: number
   /** Total heuristic tokens across the current surface. */
   readonly surfaceTokens: number
-  /** Current surface nodes in positional head-to-tail order. */
+}
+
+/** Detached immutable request-pressure and complete surface snapshot. */
+export interface TokenMeasurement extends TokenMeasurementTotals {
+  /** Every current surface node in positional head-to-tail order. */
+  readonly nodes: readonly TokenSurfaceNode[]
+}
+
+/** Detached totals plus one half-open positional slice of current surface nodes. */
+export interface TokenRangeMeasurement extends TokenMeasurementTotals {
+  /** Current-surface position represented by `nodes[0]`. */
+  readonly rangeStart: number
+  /** Selected current surface nodes in positional order. */
   readonly nodes: readonly TokenSurfaceNode[]
 }
 

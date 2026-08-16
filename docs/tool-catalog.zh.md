@@ -34,6 +34,7 @@
 | `@deepseek-ai/dsh-tool-ralph` | `ralph` | `ctx.tools`、`ctx.workflowEngine`、`ctx.subagents`、`ctx.systemPrompt`、`a calling Agent (exec.agent parents every fresh round)` | `tool/call`、`tool/result`、`workflow and child session events during execution` | - | 固定的前台工作流会在每个 Round 启动一个全新的结构化子级；模型只能选择不可变目标和可选的 Round 上限。 |
 | `@deepseek-ai/dsh-tool-skill` | `skill` | `ctx.tools`、`ctx.agents`、`ctx.skills` | `tool/call`、`tool/result`、`user/message replacement catalogs via agent.inject()` | - | - |
 | `@deepseek-ai/dsh-tool-session-query` | `session_event_read`、`session_event_search`、`session_event_trace`、`session_search`、`session_trace` | `ctx.tools`、`ctx.systemPrompt`、`ctx.sessionQuery`、`a calling Agent for workspace authority` | `tool/call`、`tool/result` | - | 这 5 个只读工具会隐藏提供方游标，并根据不可变的调用 agent 会话为每个结果授权。该包需要选择启用；需要强制截止时间或限制行内输出的组合还会挂载通用超时或 spill 策略。 |
+| `@deepseek-ai/dsh-tool-session-context` | `context_commit`、`context_discard_preparation`、`context_edit_preparation`、`context_inspect`、`context_prepare`、`context_read`、`history_read`、`history_search` | `ctx.tools`、`ctx.systemPrompt`、`ctx.sessionContext`、`a calling Agent and a selected compaction provider for mutation tools` | `tool/call`、`compaction/preparation/* during reviewed range preparation`、`compaction/* plus one replacement user/message when a preparation commits`、`tool/result` | - | 检查与检查点召回都是有界读取。范围压缩始终按 prepare、评审或编辑、再 commit 的顺序执行；所有原文都保留在仅追加 Session 日志中。 |
 | `@deepseek-ai/dsh-tool-subagent` | `subagent` | `ctx.tools`、`ctx.subagents`、`ctx.systemPrompt` | `tool/call`、`tool/result`、`child session events through the chosen provider` | `subagent`、`subagent_fork` | 注册的工具名称取决于加载时 `toolName` 配置（默认为 `subagent`）；上述 schema 对应默认值。随产品发布的组合会为每个 subagent 后端加载一次该包，因此模型还会看到绑定到 fork 后端的 `subagent_fork`。每个实例的描述、`run_in_background` 参数与 system prompt 策略取决于它自己的 `backgroundMode` 和 `enableRunInBackground`，因此两个随附 schema 并不相同：`subagent` 为 `continuable`，省略参数时默认后台运行，并由 runtime 自动投递结束结果；`subagent_fork` 保持 `one-shot`，省略参数时默认前台运行。详见 `packages/bundle/base/cordis.patch.yml` 和 `examples/acp-agent/cordis.yml`。 |
 | `@deepseek-ai/dsh-tool-subagent-control` | `interrupt_agent`、`list_agents`、`send_message` | `ctx.tools`、`ctx.subagents`、`ctx.agents and ctx.sessionProjections (list_agents only)` | `tool/call`、`tool/result`、`child session events through ctx.subagents` | - | 这些是控制可继续后台 subagent 的全局命名工具：绑定提供方的 `tool-subagent` 实例注册不同的委派工具；本包注册一次 `send_message` 和 `interrupt_agent`，另由 `list_agents` 通过单独加载的 `/list-agents` 插件提供，其目录行使用 sessionProjections 和实时 Agent 注册表。 |
 | `@deepseek-ai/dsh-tool-subagent-report` | `report` | `ctx.subagents`、`ctx.systemPrompt`、`a live continuable in-process child Agent` | `tool/call`、`tool/result`、`a user-role message in the direct parent session` | - | 按可继续的进程内子级注册，而非全局注册，因此该 schema 仅在这种子级内部可见，并且不受其全局 `toolFilter` 影响。同一份贡献还会安装子级作用域的 `tool:report` 系统提示词 section，本目录不渲染该 section。面向父级的 `send_message` 工具单独安装。 |
@@ -1471,6 +1472,220 @@ lsp 工具将提供方选择和语言服务器子进程置于 ctx.lsp 之后，�
 来源：[`packages/session-query/tool-session-query/src/index.ts`](../packages/session-query/tool-session-query/src/index.ts)
 
 这 5 个只读工具会隐藏提供方游标，并根据不可变的调用 agent 会话为每个结果授权。该包需要选择启用；需要强制截止时间或限制行内输出的组合还会挂载通用超时或 spill 策略。
+
+<a id="deepseek-aidsh-tool-session-context"></a>
+
+## `@deepseek-ai/dsh-tool-session-context`
+
+### `context_commit`
+
+在当前轮次内提交一个已评审的 preparation。它会替换未来模型 Context 中的确切范围；原文仍可从仅追加日志中召回。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Ready preparation id."
+    }
+  },
+  "required": [
+    "preparation_id"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_discard_preparation`
+
+丢弃一个 ready 或 failed preparation，不改变当前 Context。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Preparation id to discard."
+    }
+  },
+  "required": [
+    "preparation_id"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_edit_preparation`
+
+替换一个 ready preparation 的评审摘要。这项操作仍不改变当前 Context。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "preparation_id": {
+      "type": "string",
+      "description": "Opaque preparation id from context_prepare or context_inspect."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Complete replacement checkpoint Markdown."
+    }
+  },
+  "required": [
+    "preparation_id",
+    "summary"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_inspect`
+
+把模型当前确切可见的 Context 检查为平衡单元、token 价格、代际、检查点和待评审 preparation。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "before_index": {
+      "type": "integer",
+      "description": "Exclusive unit index for an earlier page. Omit to read the current tail."
+    },
+    "limit": {
+      "type": "integer",
+      "description": "Maximum units to return, capped at 100."
+    }
+  }
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_prepare`
+
+为一段连续且平衡的单元范围生成并持久记录可评审摘要，不改变当前 Context。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "start_unit_id": {
+      "type": "string",
+      "description": "First unit id from context_inspect."
+    },
+    "end_unit_id": {
+      "type": "string",
+      "description": "Last unit id from context_inspect."
+    },
+    "preservation_brief": {
+      "type": "string",
+      "description": "Exact facts, literals, or artifacts the summary must preserve."
+    }
+  },
+  "required": [
+    "start_unit_id",
+    "end_unit_id"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `context_read`
+
+读取 `context_inspect` 返回的一个 `unit_id` 所代表的完整当前内容。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "unit_id": {
+      "type": "string",
+      "description": "Opaque current Context unit id."
+    }
+  },
+  "required": [
+    "unit_id"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `history_read`
+
+读取一个检查点所遮蔽确切原文的有界页面，并可选择递归展开嵌套检查点。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "description": "Checkpoint id from context_inspect."
+    },
+    "cursor": {
+      "type": "string",
+      "description": "Opaque nextCursor from the previous history_read page."
+    },
+    "recursive": {
+      "type": "boolean",
+      "description": "Expand nested checkpoints. Defaults to true."
+    }
+  },
+  "required": [
+    "checkpoint_id"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+### `history_search`
+
+使用有界字面查询搜索从一个检查点可达的确切原文。
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "checkpoint_id": {
+      "type": "string",
+      "description": "Checkpoint id from context_inspect."
+    },
+    "query": {
+      "type": "string",
+      "description": "Literal text to find."
+    },
+    "cursor": {
+      "type": "string",
+      "description": "Opaque nextCursor from the previous search page."
+    },
+    "case_sensitive": {
+      "type": "boolean",
+      "description": "Use exact case. Defaults to false."
+    },
+    "recursive": {
+      "type": "boolean",
+      "description": "Search nested checkpoints. Defaults to true."
+    }
+  },
+  "required": [
+    "checkpoint_id",
+    "query"
+  ]
+}
+```
+
+来源：[`packages/session/tool-session-context/src/index.ts`](../packages/session/tool-session-context/src/index.ts)
+
+检查与检查点召回都是有界读取。范围压缩始终按 prepare、评审或编辑、再 commit 的顺序执行；所有原文都保留在仅追加 Session 日志中。
 
 <a id="deepseek-aidsh-tool-subagent"></a>
 

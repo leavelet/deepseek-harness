@@ -123,6 +123,23 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Owns isolated per-session replay folds; pressure consumers share immutable revisioned measurements.',
   },
   {
+    key: 'compactions',
+    pkg: 'compaction',
+    title: 'Agent-scoped compaction provider directory',
+    mode: 'seam',
+    implementations: ['compaction-basic'],
+    consumers: ['session-context'],
+    note: 'Providers register for one Agent composition or as the process fallback; Session Context resolves the exact provider selected for the target Agent.',
+  },
+  {
+    key: 'sessionContext',
+    pkg: 'session-context',
+    title: 'Current model-context management',
+    mode: 'core',
+    consumers: ['tool-session-context'],
+    note: 'Owns bounded current-context inspection, append-only same-Session replacement, reviewed range compaction, and checkpoint-original recall.',
+  },
+  {
     key: 'toolResultPruner',
     pkg: 'compaction-tool-result-pruner',
     title: 'Model-free tool-result pruning',

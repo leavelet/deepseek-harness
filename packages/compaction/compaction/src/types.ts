@@ -9,9 +9,62 @@
 
 import type { ContentBlock, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import type { CompactionId } from './brand.ts'
+import type { CompactionId, CompactionPreparationId } from './brand.ts'
 
-export type { CompactionId }
+export type { CompactionId, CompactionPreparationId }
+
+/** Stable selected-span facts recorded before range summarization starts. */
+export interface CompactionPreparationRequest {
+  preparationId: CompactionPreparationId
+  start: number
+  end: number
+  shadowedSeqs: number[]
+  shadowedDigest: string
+  shadowedTokenCount: number
+  unitCount: number
+  preservationBrief?: string
+}
+
+/** One deterministic map input or reducer input in a range preparation. */
+export interface CompactionPreparationChunk {
+  index: number
+  stage: 'map' | 'reduce'
+  startSeq: number
+  endSeq: number
+  part: number
+  parts: number
+  estimatedTokens: number
+  inputDigest: string
+}
+
+/** One completed summarizer call, recorded independently of its completion order. */
+export type CompactionPreparationCall = {
+  index: number
+  stage: 'map' | 'reduce'
+  chunkIndexes: number[]
+  summary: ContentBlock[]
+  provider: string
+  model: string
+  maxTokens?: number
+  usage?: TokenUsage
+} & (
+  | { rawOutput: ContentBlock[]; llmStreamCall: true }
+  | { rawOutput?: ContentBlock[]; llmStreamCall?: never }
+)
+
+/** Complete generated preparation ready for review or a revalidated commit. */
+export interface CompactionPreparation {
+  request: CompactionPreparationRequest
+  chunks: CompactionPreparationChunk[]
+  calls: CompactionPreparationCall[]
+  summary: ContentBlock[]
+}
+
+/** Progress emitted after one preparation call settles successfully. */
+export interface CompactionPreparationProgress {
+  kind: 'call'
+  call: CompactionPreparationCall
+}
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -20,7 +73,12 @@ declare module '@deepseek-ai/dsh-session/types' {
      * `compaction/end`. A numbered owner is strictly enclosed by that open turn;
      * `null` identifies a standalone manual transaction between turns.
      */
-    'compaction/start': { compactionId: CompactionId; sourceCommandId?: CommandId; turn: number | null }
+    'compaction/start': {
+      compactionId: CompactionId
+      sourceCommandId?: CommandId
+      preparationId?: CompactionPreparationId
+      turn: number | null
+    }
     /**
      * Completed summary, its inputs, and its model call facts — log-only, no surfaceOp.
      * The summary content is in `data.summary`; the actual surface replacement
@@ -33,6 +91,8 @@ declare module '@deepseek-ai/dsh-session/types' {
     'compaction/summary': {
       compactionId: CompactionId
       sourceCommandId?: CommandId
+      preparationId?: CompactionPreparationId
+      summarySource?: 'generated' | 'human' | 'model'
       summary: ContentBlock[]
       shadowedRange: { start: number; end: number }
       shadowedSeqs: number[]
@@ -68,7 +128,13 @@ declare module '@deepseek-ai/dsh-session/types' {
      * Marks the end of a compaction — log-only, releases the lock. Its owner
      * matches `compaction/start`; `error` records an unsuccessful attempt.
      */
-    'compaction/end': { compactionId: CompactionId; sourceCommandId?: CommandId; turn: number | null; error?: string }
+    'compaction/end': {
+      compactionId: CompactionId
+      sourceCommandId?: CommandId
+      preparationId?: CompactionPreparationId
+      turn: number | null
+      error?: string
+    }
     /**
      * Shadow price of one model-free prune replacement — log-only, no
      * surfaceOp. The shared shadow-price protocol: a surface `replace` event
@@ -85,6 +151,34 @@ declare module '@deepseek-ai/dsh-session/types' {
       shadowedSeqs: number[]
       /** Heuristic price of the shadowed content under the token-meter's fixed estimator. */
       shadowedTokenCount: number
+    }
+    /** Durable range selection recorded before any preparation provider call. */
+    'compaction/preparation/requested': CompactionPreparationRequest
+    /** One completed map or reduction call in a durable preparation. */
+    'compaction/preparation/call': {
+      preparationId: CompactionPreparationId
+      call: CompactionPreparationCall
+    }
+    /** Generated summary and deterministic chunk plan ready for review. */
+    'compaction/preparation/ready': {
+      preparationId: CompactionPreparationId
+      chunks: CompactionPreparationChunk[]
+      summary: ContentBlock[]
+    }
+    /** Review-time summary replacement; the latest edit is the commit candidate. */
+    'compaction/preparation/edited': {
+      preparationId: CompactionPreparationId
+      summary: ContentBlock[]
+      source: 'human' | 'model'
+    }
+    /** Terminal preparation failure before surface mutation. */
+    'compaction/preparation/failed': {
+      preparationId: CompactionPreparationId
+      error: string
+    }
+    /** Review discarded a ready or failed preparation without changing the surface. */
+    'compaction/preparation/discarded': {
+      preparationId: CompactionPreparationId
     }
   }
 }

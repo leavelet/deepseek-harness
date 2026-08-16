@@ -47,6 +47,7 @@
     // leaf through a type-only import in transcript-adapter.ts; composite
     // rootDir rules make both paths depend on this runtime project reference.
     { "path": "./packages/compaction/compaction" },
+    { "path": "./packages/session/session-context" },
     { "path": "./packages/client/ui-slots" },
     { "path": "./packages/client/schema-form" },
     { "path": "./packages/client/ui-attachment" },
@@ -65,6 +66,7 @@
     { "path": "./packages/client/ui-layout" },
     { "path": "./packages/client/ui-sidebar" },
     { "path": "./packages/client/ui-conversation" },
+    { "path": "./packages/client/ui-context" },
     { "path": "./packages/client/ui-tool" },
     { "path": "./packages/client/ui-deliverables" },
     { "path": "./packages/client/ui-workflow-run" },

@@ -10,14 +10,15 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   CompactionId,
   ManualCompactionError,
+  compactionPreparationDigest,
   compactCheckpointSource,
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
-import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
+import type { CompactionPreparation, CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
-import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { SessionEventFold } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
@@ -41,7 +42,8 @@ interface SurfaceSelection {
 
 /** A selection with its priced snapshot and the replay input built from it. */
 interface PreparedCompaction extends SurfaceSelection {
-  readonly measurement: TokenMeasurement
+  /** Complete positional snapshot only when whole-surface stability is required. */
+  readonly wholeSurfaceNodes?: TokenMeasurement['nodes']
   readonly selectedNodes: TokenMeasurement['nodes']
   readonly shadowedTokenCount: number
   readonly input: SummarizationInput
@@ -49,6 +51,7 @@ interface PreparedCompaction extends SurfaceSelection {
 
 type SummarizedCompaction = PreparedCompaction & SummaryResult & {
   readonly checkpointMessage: UserMessage
+  readonly summarySource?: 'generated' | 'human' | 'model'
 }
 
 interface CompactionTransactionOptions {
@@ -60,6 +63,10 @@ interface CompactionTransactionOptions {
   readonly flush?: () => Promise<void>
   /** Manual command that initiated this transaction, when present. */
   readonly sourceCommandId?: CommandId
+  /** Reviewed preparation correlated with this standard bracket. */
+  readonly preparationId?: CompactionPreparation['request']['preparationId']
+  /** Origin of the final reviewed summary. */
+  readonly summarySource?: 'generated' | 'human' | 'model'
 }
 
 interface CompactionEntryState {
@@ -208,6 +215,7 @@ export async function compactSurfaceRegion(
   const lifecycle = {
     compactionId,
     ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
+    ...options.preparationId === undefined ? {} : { preparationId: options.preparationId },
     turn: owner,
   }
   const startEvent = session.append('compaction/start', lifecycle)
@@ -222,7 +230,7 @@ export async function compactSurfaceRegion(
   let stage: TransactionFailure['stage'] = 'summary'
 
   try {
-    const prepared = prepareCompaction(dependencies, session, selection)
+    const prepared = prepareCompaction(dependencies, session, selection, options.stability)
     const summarized = await summarizeCompaction(
       dependencies,
       prepared,
@@ -231,10 +239,13 @@ export async function compactSurfaceRegion(
       options.sourceCommandId,
       signal,
     )
+    const reviewed = options.summarySource === undefined
+      ? summarized
+      : { ...summarized, summarySource: options.summarySource }
     if (options.owner === null) signal?.throwIfAborted()
-    assertStable(dependencies, session, summarized)
+    assertStable(dependencies, session, reviewed)
     stage = 'commit'
-    const pending = commitCompactionBody(session, startEvent, summarized)
+    const pending = commitCompactionBody(session, startEvent, reviewed)
     closing = true
     const endEvent = session.append('compaction/end', lifecycle)
     closed = true
@@ -275,6 +286,90 @@ export async function compactSurfaceRegion(
   /* v8 ignore next -- every path without a result records and throws a failure above. */
   if (result === undefined) throw new Error('compaction committed without a result')
   return result
+}
+
+/**
+ * Commit one reviewed durable preparation through the standard standalone bracket.
+ * @param dependencies - token meter used for exact current-span and shrink validation.
+ * @param preparation - generated selection, chunks, calls, and summary.
+ * @param summary - reviewed final summary.
+ * @param source - generated, human-edited, or model-edited origin.
+ * @param owner - numbered open turn or standalone idle bracket.
+ * @param agent - idle Agent whose Session is mutated.
+ * @param signal - cancellation for maintenance and persistence.
+ * @param flush - durability checkpoint after the closed bracket.
+ * @returns the standard compaction result.
+ */
+export function commitPreparedSurfaceRegion(
+  dependencies: RegionDependencies,
+  preparation: CompactionPreparation,
+  summary: readonly ContentBlock[],
+  source: 'generated' | 'human' | 'model',
+  owner: 'current-turn' | null,
+  agent: Agent,
+  signal: AbortSignal,
+  flush?: () => Promise<void>,
+): Promise<CompactionResult> {
+  signal.throwIfAborted()
+  assertPreparationCurrent(dependencies, agent.session, preparation)
+  const finalCall = [...preparation.calls].sort((left, right) => left.index - right.index).at(-1)
+  if (finalCall === undefined) {
+    throw new ManualCompactionError('summary', 'prepared compaction has no provider call')
+  }
+  const callProvenance = finalCall.llmStreamCall === true
+    ? { rawOutput: finalCall.rawOutput, llmStreamCall: true as const }
+    : finalCall.rawOutput === undefined ? {} : { rawOutput: finalCall.rawOutput }
+  return compactSurfaceRegion(
+    {
+      meter: dependencies.meter,
+      summarize: () => Promise.resolve({
+        summary: structuredClone([...summary]),
+        provider: finalCall.provider,
+        model: finalCall.model,
+        ...finalCall.maxTokens === undefined ? {} : { maxTokens: finalCall.maxTokens },
+        ...finalCall.usage === undefined ? {} : { usage: finalCall.usage },
+        ...callProvenance,
+      }),
+    },
+    agent.session,
+    preparation.request.start,
+    preparation.request.end,
+    agent,
+    {
+      owner,
+      stability: 'selected-span',
+      preparationId: preparation.request.preparationId,
+      summarySource: source,
+      ...flush === undefined ? {} : { flush },
+    },
+    signal,
+  )
+}
+
+/** Reject a preparation whose exact selected membership or price changed. */
+function assertPreparationCurrent(
+  dependencies: RegionDependencies,
+  session: Session,
+  preparation: CompactionPreparation,
+): void {
+  let selection: SurfaceSelection
+  try {
+    selection = validateSurfaceRegion(session, preparation.request.start, preparation.request.end)
+  } catch (error: unknown) {
+    throw new ManualCompactionError('changed', 'the prepared context range is no longer current', { cause: error })
+  }
+  if (compactionPreparationDigest(selection.shadowedSeqs) !== preparation.request.shadowedDigest
+    || selection.shadowedSeqs.length !== preparation.request.shadowedSeqs.length
+    || selection.shadowedSeqs.some((seq, index) => seq !== preparation.request.shadowedSeqs[index])) {
+    throw new ManualCompactionError('changed', 'the prepared context range membership changed')
+  }
+  const selected = dependencies.meter.measureRange(session, selection.startIdx, selection.endIdx + 1).nodes
+  const tokens = selected.reduce((sum, node) => sum + node.tokens, 0)
+  if (selected.length !== selection.shadowedSeqs.length
+    || selected.some((node, index) => node.seq !== selection.shadowedSeqs[index])
+    || tokens !== preparation.request.shadowedTokenCount) {
+    throw new ManualCompactionError('changed', 'the prepared context range price changed')
+  }
 }
 
 /** Classify one closed manual attempt without weakening cancellation precedence. */
@@ -364,16 +459,21 @@ function prepareCompaction(
   dependencies: RegionDependencies,
   session: Session,
   selection: SurfaceSelection,
+  stability: CompactionTransactionOptions['stability'],
 ): PreparedCompaction {
-  const measurement = dependencies.meter.measure(session)
-  const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
+  const wholeSurface = stability === 'whole-surface'
+    ? dependencies.meter.measure(session)
+    : undefined
+  const selectedNodes = wholeSurface === undefined
+    ? dependencies.meter.measureRange(session, selection.startIdx, selection.endIdx + 1).nodes
+    : wholeSurface.nodes.slice(selection.startIdx, selection.endIdx + 1)
   if (selectedNodes.length !== selection.shadowedSeqs.length
     || selectedNodes.some((node, index) => node.seq !== selection.shadowedSeqs[index])) {
     throw new SurfaceChangedError('compaction: selected surface changed before summarization began')
   }
   return {
     ...selection,
-    measurement,
+    ...wholeSurface === undefined ? {} : { wholeSurfaceNodes: wholeSurface.nodes },
     selectedNodes,
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
     input: buildSummarizationInput(session, selection.shadowedSeqs),
@@ -413,8 +513,11 @@ function assertWholeSurfaceUnchanged(
   session: Session,
   prepared: PreparedCompaction,
 ): void {
+  if (prepared.wholeSurfaceNodes === undefined) {
+    throw new SurfaceChangedError('compaction: whole-surface stability snapshot is unavailable')
+  }
   const current = dependencies.meter.measure(session)
-  if (!isDeepStrictEqual(current.nodes, prepared.measurement.nodes)) {
+  if (!isDeepStrictEqual(current.nodes, prepared.wholeSurfaceNodes)) {
     throw new SurfaceChangedError('compaction: session surface changed during summarization')
   }
 }
@@ -441,7 +544,7 @@ function assertSelectedSpanStable(
   if (!isDeepStrictEqual([...current.shadowedSeqs], [...prepared.shadowedSeqs])) {
     throw new SurfaceChangedError('compaction: the selected span changed during summarization')
   }
-  const measured = dependencies.meter.measure(session).nodes.slice(current.startIdx, current.endIdx + 1)
+  const measured = dependencies.meter.measureRange(session, current.startIdx, current.endIdx + 1).nodes
   if (!isDeepStrictEqual(measured, prepared.selectedNodes)) {
     throw new SurfaceChangedError('compaction: the selected span was rewritten during summarization')
   }
@@ -473,6 +576,10 @@ function commitCompactionBody(
     ...startEvent.data.sourceCommandId === undefined
       ? {}
       : { sourceCommandId: startEvent.data.sourceCommandId },
+    ...startEvent.data.preparationId === undefined
+      ? {}
+      : { preparationId: startEvent.data.preparationId },
+    ...summarized.summarySource === undefined ? {} : { summarySource: summarized.summarySource },
     summary,
     ...callProvenance,
     shadowedRange: { start, end },

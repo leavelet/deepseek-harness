@@ -6,6 +6,7 @@
     - img
   - tablist:
     - tab "Chat" [selected]
+    - tab "Context"
     - tab "Trajectory"
 - text: Show the Markdown image policy. {{clock}}
 - button "Copy":

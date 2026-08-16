@@ -1934,6 +1934,96 @@
       "doc": "docs/subsystems/feedback.md",
       "symbol": "MessageFeedbackDeleteResult",
       "source": "packages/feedback/message-feedback/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationRequest",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationChunk",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationCall",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparation",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/core.md",
+      "symbol": "ContextRunRequest",
+      "source": "packages/core/agent/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/core.md",
+      "symbol": "ContextRunAgent",
+      "source": "packages/core/agent/src/runtime-types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextUnit",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextSnapshot",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextPreparation",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextRewriteRequest",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextRewriteResult",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextHistoryEntry",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextHistoryReadResult",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextHistorySearchMatch",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextHistorySearchResult",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session.md",
+      "symbol": "SessionSurfaceCut",
+      "source": "packages/core/session/src/index.ts"
+    },
+    {
+      "doc": "docs/subsystems/token-meter.md",
+      "symbol": "TokenMeasurementTotals",
+      "source": "packages/llm/token-meter/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/token-meter.md",
+      "symbol": "TokenRangeMeasurement",
+      "source": "packages/llm/token-meter/src/types.ts"
     }
   ]
 }

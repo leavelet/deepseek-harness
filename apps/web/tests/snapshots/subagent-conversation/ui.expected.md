@@ -13,6 +13,7 @@
     - img
   - tablist:
     - tab "Chat" [selected]
+    - tab "Context"
     - tab "Trajectory"
 - text: Explain event sourcing in one sentence. {{clock}}
 - button "Copy":

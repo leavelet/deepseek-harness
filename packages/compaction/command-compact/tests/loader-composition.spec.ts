@@ -45,6 +45,14 @@ class LoaderCompactionEngine extends CompactionEngine {
     return Promise.resolve(RESULT)
   }
 
+  override prepareRegion(): Promise<never> {
+    return Promise.reject(new Error('not used by loader composition'))
+  }
+
+  override commitPrepared(): Promise<CompactionResult> {
+    return Promise.resolve(RESULT)
+  }
+
   override compactNow(
     agent: ManualCompactAgentContext,
     _signal: AbortSignal,

@@ -67,7 +67,7 @@ const COMPACTION_INSTRUCTION = [
 
 /** Framing that makes the replacement user message established context. */
 const CHECKPOINT_PREAMBLE =
-  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
+  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Later context wins if it conflicts with this checkpoint. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
 
 /**
  * The replayed conversation surface the summarizer condenses. Reproducing the
@@ -75,7 +75,8 @@ const CHECKPOINT_PREAMBLE =
  * lets the auxiliary call reuse the provider's warm prefix cache; the trailing
  * compaction instruction is then the only novel input.
  */
-export interface SummarizationInput {
+export interface PrefixSummarizationInput {
+  readonly kind?: 'prefix'
   /** The conversation's own system prompt, reused for prefix-cache alignment; absent for a system-less request. */
   readonly system?: string
   /** The conversation's tool schemas, reused for prefix-cache alignment; absent when the request carried none. */
@@ -83,6 +84,17 @@ export interface SummarizationInput {
   /** The shadowed region, in surface order, that precedes the compaction instruction. */
   readonly messages: readonly Message[]
 }
+
+/** Position-local canonical document used by reviewed range compaction. */
+export interface RangeSummarizationInput {
+  readonly kind: 'range'
+  readonly stage: 'map' | 'reduce'
+  readonly document: string
+  readonly preservationBrief?: string
+}
+
+/** One prefix-cache or position-local summarization input. */
+export type SummarizationInput = PrefixSummarizationInput | RangeSummarizationInput
 
 /** Safe summary content plus the exact auxiliary call envelope recorded with it. */
 export type SummaryResult = {
@@ -143,19 +155,25 @@ export async function summarizeWithLlm(
   }
 
   const assembler = new BlockAssembler()
-  const messages: Message[] = [
-    ...input.messages,
-    createUserMessage({
-      content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+  const range = input.kind === 'range'
+  const messages: Message[] = range
+    ? [createUserMessage({
+      content: [{ type: 'text', text: rangeInstruction(input) }],
       source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
-    }),
-  ]
+    })]
+    : [
+      ...input.messages,
+      createUserMessage({
+        content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+        source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
+      }),
+    ]
   const options: GenerateOptions = {
     provider: target.provider,
     model: target.model,
     messages,
-    ...input.system === undefined ? {} : { system: input.system },
-    ...input.tools === undefined ? {} : { tools: [...input.tools] },
+    ...range || input.system === undefined ? {} : { system: input.system },
+    ...range || input.tools === undefined ? {} : { tools: [...input.tools] },
     maxTokens: config.maxTokens,
     sessionId: agent.session.id,
     purpose: 'compaction',
@@ -179,6 +197,37 @@ export async function summarizeWithLlm(
     maxTokens: config.maxTokens,
     ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
   }
+}
+
+/** Position-local map/reduce directive that never invents global current-work state. */
+function rangeInstruction(input: RangeSummarizationInput): string {
+  const task = input.stage === 'map'
+    ? 'Summarize the selected context fragment below.'
+    : 'Merge the partial summaries below into one checkpoint.'
+  return [
+    'You are a context compaction engine for an AI coding assistant.',
+    task,
+    'The result replaces only this position in a larger conversation. Do not infer the global current task or next action.',
+    'Output exactly these Markdown sections in order. Use concise bullets and write "(none)" for an empty section.',
+    '',
+    '## Outcomes',
+    '## Decisions and Constraints',
+    '## Artifacts and State Changes',
+    '## Commands, Errors, and Results',
+    '## Background Facts Still in Force',
+    '## Open Threads Originating Here',
+    '## Literal Anchors',
+    '',
+    'Preserve exact paths, commands, identifiers, error strings, numeric values, signatures, and syntax fragments when they may be needed later.',
+    'Do not mention this summarization request or the compaction mechanism. Output only the checkpoint Markdown.',
+    input.preservationBrief === undefined || input.preservationBrief.trim() === ''
+      ? 'Additional preservation brief: (none)'
+      : `Additional preservation brief: ${input.preservationBrief}`,
+    '',
+    '<selected-context>',
+    input.document,
+    '</selected-context>',
+  ].join('\n')
 }
 
 /**

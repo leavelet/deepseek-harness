@@ -3,6 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AttachmentIdType, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
+import { isSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
 import type {
   HistoryEntry, IApiClient, MessageId, MuxFrame, PromptContentPart, QueueAction, RpcError,
   RpcId, RpcResponse, RpcResult, SessionId, SubagentAddress, ToolEventView,
@@ -100,6 +101,8 @@ export class Session implements SessionFace {
   private removed = false
   private promptError: PromptError | null = null
   private lastAgentError: string | null = null
+  /** Latest surface-bearing event seq in the installed history plus raw live tail. */
+  private surfaceRevision: number | null = null
   /** Live events buffered during open/resync and stitched by sequence once history lands. */
   private liveBuffer: { event: SessionEvent; view: ToolEventView | undefined }[] = []
   /** Gap repair in flight; live events detour to the buffer until the tail page lands. */
@@ -652,6 +655,7 @@ export class Session implements SessionFace {
   private installWindow(entries: HistoryEntry[], hasMore: boolean, projections?: ProjectionsBaseline): void {
     this.events = entries.map(e => e.event)
     this.views = entries.map(e => e.view)
+    this.surfaceRevision = latestSurfaceRevision(this.events)
     this.baseSeq = entries[0] === undefined ? 0 : historyEntryFirstSeq(entries[0])
     this.hasMore = hasMore
     if (this.events.some(event => event.type === 'turn/start')) this.firstPromptPendingTurn = false
@@ -669,10 +673,12 @@ export class Session implements SessionFace {
     if (tailSeq !== null && event.seq <= tailSeq) return 'none' // replay overlap, drop
     this.events.push(event)
     this.views.push(view)
+    const surfaceChanged = isSurfaceEvent(event)
+    if (surfaceChanged) this.surfaceRevision = event.seq
     if (event.type === 'turn/start') this.firstPromptPendingTurn = false
     const queueChanged = this.queueMirror.acceptDurable(event)
     const publication = this.conversation.append({ event, view })
-    return queueChanged ? 'immediate' : publication
+    return queueChanged || surfaceChanged ? 'immediate' : publication
   }
 
   /** Land a live session/event (open/repair in flight -> buffer; overlapping seq -> drop;
@@ -734,6 +740,7 @@ export class Session implements SessionFace {
     const legacy = chat.legacy
     return {
       sessionId: this.sessionId,
+      surfaceRevision: this.surfaceRevision,
       views: this.conversation,
       chat,
       nodes: legacy.nodes,
@@ -775,6 +782,15 @@ export class Session implements SessionFace {
       ? this.api.sessions.history({ sessionId: this.sessionId, ...payload })
       : this.api.subagents.history({ ...this.address, ...payload })
   }
+}
+
+/** Latest event that changed model-visible surface membership in one installed window. */
+function latestSurfaceRevision(events: readonly SessionEvent[]): number | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event !== undefined && isSurfaceEvent(event)) return event.seq
+  }
+  return null
 }
 
 /** Convert one wire history row into the assembler's transport-neutral input. */

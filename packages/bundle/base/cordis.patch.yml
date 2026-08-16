@@ -281,6 +281,14 @@
     - id: token-meter
       name: '@deepseek-ai/dsh-token-meter'
 
+    - id: compaction-directory
+      name: '@deepseek-ai/dsh-compaction/directory'
+
+    - id: session-context
+      name: '@deepseek-ai/dsh-session-context'
+      config:
+        previewChars: 160
+
     - id: compaction-basic
       name: '@deepseek-ai/dsh-compaction-basic'
 
@@ -288,6 +296,9 @@
     # independent, so it follows whichever compaction service this leaf mounts.
     - id: command-compact
       name: '@deepseek-ai/dsh-command-compact'
+
+    - id: tool-session-context
+      name: '@deepseek-ai/dsh-tool-session-context'
 
     - id: subagent
       name: '@deepseek-ai/dsh-subagent'

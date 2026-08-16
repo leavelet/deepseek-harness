@@ -6,11 +6,11 @@
 
 来源：[`packages/llm/token-meter/src/types.ts`](../../packages/llm/token-meter/src/types.ts)
 
-## `TokenMeasurement`
+## 计量类型
 
 ```ts type-equiv
-/** Detached immutable request-pressure and surface snapshot at one consumed log revision. */
-interface TokenMeasurement {
+/** Request-pressure totals shared by complete and positional-range measurements. */
+interface TokenMeasurementTotals {
   /** Number of durable events consumed; equal to the next unread event seq. */
   readonly logRevision: number
   /** Provider or heuristic anchor used for this measurement. */
@@ -21,12 +21,28 @@ interface TokenMeasurement {
   readonly totalTokens: number
   /** Total heuristic tokens across the current surface. */
   readonly surfaceTokens: number
-  /** Current surface nodes in positional head-to-tail order. */
+}
+```
+
+```ts type-equiv
+/** Detached immutable request-pressure and complete surface snapshot. */
+interface TokenMeasurement extends TokenMeasurementTotals {
+  /** Every current surface node in positional head-to-tail order. */
   readonly nodes: readonly TokenSurfaceNode[]
 }
 ```
 
-`baseline.kind === 'usage'` 表示最近一次成功的提供方调用具有相同的规范请求 envelope，且该调用的总量不低于其完整启发式锚点。`estimated` 表示不存在可复用的保守 usage 锚点，因此服务使用固定启发式规则对完整信封和表层定价。后续成功请求会替换早先的锚点；有符号的 `surfaceDeltaTokens` 会保留相对于匹配锚点的增长与缩减。`totalTokens` 仍表示请求与响应压力，`surfaceTokens` 则是仅针对表层的启发式总量，等于所有节点价格之和。
+```ts type-equiv
+/** Detached totals plus one half-open positional slice of current surface nodes. */
+interface TokenRangeMeasurement extends TokenMeasurementTotals {
+  /** Current-surface position represented by `nodes[0]`. */
+  readonly rangeStart: number
+  /** Selected current surface nodes in positional order. */
+  readonly nodes: readonly TokenSurfaceNode[]
+}
+```
+
+`measure()` 返回全部位置节点；`measureRange(from, to)` 只返回选中的半开区间，同时保留相同总量与已消费 revision。`baseline.kind === 'usage'` 表示最近一次成功的提供方调用具有相同的规范请求 envelope，且该调用的总量不低于其完整启发式锚点。`estimated` 表示不存在可复用的保守 usage 锚点，因此服务使用固定启发式规则对完整 envelope 和表层定价。后续成功请求会替换早先的锚点；有符号的 `surfaceDeltaTokens` 会保留相对于匹配锚点的增长与缩减。`totalTokens` 仍表示请求与响应压力，`surfaceTokens` 则是仅针对表层的启发式总量，等于全部当前节点价格之和。
 
 ## `TokenSurfaceNode`
 
@@ -76,6 +92,16 @@ Replay owner for one service-wide estimator and isolated per-session folds.
 measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement
 
 /**
+ * Measure full request pressure while copying only one positional surface range.
+ * @param session - session to replay through its current durable tail.
+ * @param from - inclusive current-surface position.
+ * @param to - exclusive current-surface position.
+ * @param requestHeader - optional effective request envelope replacing the latest logged header.
+ * @returns detached totals plus the selected priced nodes.
+ */
+measureRange( session: Session, from: number, to: number, requestHeader?: EpochHeader, ): TokenRangeMeasurement
+
+/**
  * Heuristically price one model-visible message (instance face of the pure
  * `estimateMessage` export from `estimate.ts`).
  * @param message - message to price without mutation.
@@ -86,5 +112,5 @@ estimateMessage(message: Message): number
 
 Types: [EpochHeader](session.md) · [Message](llm-streaming.md) · [Session](session.md)
 
-Source: [`packages/llm/token-meter/src/index.ts:73`](../../packages/llm/token-meter/src/index.ts)
+Source: [`packages/llm/token-meter/src/index.ts:75`](../../packages/llm/token-meter/src/index.ts)
 <!-- END GENERATED cordis-surface -->

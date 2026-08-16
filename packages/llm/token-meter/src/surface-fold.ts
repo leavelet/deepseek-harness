@@ -26,6 +26,50 @@ export interface SurfaceTokenFold {
   readonly deltaTokens: number
 }
 
+/** Validated mutation plan committed only after the caller's remaining fold checks pass. */
+export interface SurfaceTokenPlan {
+  readonly tokens: number
+  readonly deltaTokens: number
+  apply(nodes: TokenSurfaceNode[]): void
+}
+
+/**
+ * Validate and price one surface event without copying or mutating the current nodes.
+ * @param nodes - mutable priced surface owned by the replay state.
+ * @param event - surface event to plan.
+ * @returns a no-throw commit after every fallible lookup and price has succeeded.
+ */
+export function planSurfaceTokens(
+  nodes: readonly TokenSurfaceNode[],
+  event: SurfaceEvent,
+): SurfaceTokenPlan {
+  const message = deriveEventMessage(event)
+  const tokens = message === null ? 0 : estimateMessage(message)
+  const op = event.surfaceOp
+  if (op === 'append') {
+    return {
+      tokens,
+      deltaTokens: tokens,
+      apply: (target) => { target.push({ seq: event.seq, tokens }) },
+    }
+  }
+  const startIdx = nodes.findIndex(node => node.seq === op.start)
+  const endIdx = nodes.findIndex(node => node.seq === op.end)
+  if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
+    throw new Error(
+      `token surface: replace at seq ${event.seq} has invalid current range ${op.start}-${op.end}`,
+    )
+  }
+  const removed = nodes
+    .slice(startIdx, endIdx + 1)
+    .reduce((total, node) => total + node.tokens, 0)
+  return {
+    tokens,
+    deltaTokens: tokens - removed,
+    apply: (target) => { target.splice(startIdx, endIdx - startIdx + 1, { seq: event.seq, tokens }) },
+  }
+}
+
 /**
  * Fold one surface event onto a priced surface.
  *
@@ -43,23 +87,8 @@ export function foldSurfaceTokens(
   nodes: readonly TokenSurfaceNode[],
   event: SurfaceEvent,
 ): SurfaceTokenFold {
-  const message = deriveEventMessage(event)
-  const tokens = message === null ? 0 : estimateMessage(message)
-  const op = event.surfaceOp
-  if (op === 'append') {
-    return { tokens, nodes: [...nodes, { seq: event.seq, tokens }], deltaTokens: tokens }
-  }
-  const startIdx = nodes.findIndex(node => node.seq === op.start)
-  const endIdx = nodes.findIndex(node => node.seq === op.end)
-  if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
-    throw new Error(
-      `token surface: replace at seq ${event.seq} has invalid current range ${op.start}-${op.end}`,
-    )
-  }
-  const removed = nodes
-    .slice(startIdx, endIdx + 1)
-    .reduce((total, node) => total + node.tokens, 0)
   const next = [...nodes]
-  next.splice(startIdx, endIdx - startIdx + 1, { seq: event.seq, tokens })
-  return { tokens, nodes: next, deltaTokens: tokens - removed }
+  const plan = planSurfaceTokens(nodes, event)
+  plan.apply(next)
+  return { tokens: plan.tokens, nodes: next, deltaTokens: plan.deltaTokens }
 }

@@ -264,6 +264,7 @@ const subsystemGroups = [
   ]],
   ['会话与持久化', 'Sessions and persistence', [
     ['session.md', '会话', 'Sessions'],
+    ['session-context.md', '会话上下文', 'Session Context'],
     ['session-query.md', '会话查询', 'Session query'],
     ['session-reference.md', '会话引用', 'Session references'],
     ['session-title.md', '会话标题', 'Session titles'],

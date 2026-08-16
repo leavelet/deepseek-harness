@@ -55,11 +55,15 @@ import * as ToolSchedule from '@deepseek-ai/dsh-schedule'
 import Lsp from '@deepseek-ai/dsh-lsp'
 import * as ToolLsp from '@deepseek-ai/dsh-tool-lsp'
 import * as ToolSkill from '@deepseek-ai/dsh-tool-skill'
+import CompactionDirectory from '@deepseek-ai/dsh-compaction/directory'
+import SessionContextService from '@deepseek-ai/dsh-session-context'
+import * as ToolSessionContext from '@deepseek-ai/dsh-tool-session-context'
 import * as ToolSessionQuery from '@deepseek-ai/dsh-tool-session-query'
 import * as ToolTasks from '@deepseek-ai/dsh-tool-jobs'
 import * as ToolTodo from '@deepseek-ai/dsh-tool-todo'
 import * as ToolSubagent from '@deepseek-ai/dsh-tool-subagent'
 import * as ToolWeb from '@deepseek-ai/dsh-tool-web'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import VmWorkflowEngine from '@deepseek-ai/dsh-workflow-worker-thread'
 import * as ToolRalph from '@deepseek-ai/dsh-tool-ralph'
 import * as ToolWorkflow from '@deepseek-ai/dsh-tool-workflow'
@@ -434,6 +438,32 @@ const TOOL_PACKAGES: ToolPackage[] = [
     },
     note:
       'The five read-only tools hide provider cursors and authorize every result from the immutable calling agent session. The package is opt-in; compositions that need enforced deadlines or bounded inline output also mount the generic timeout or spill policies.',
+  },
+  {
+    pkg: '@deepseek-ai/dsh-tool-session-context',
+    dir: 'tool-session-context',
+    source: 'packages/session/tool-session-context/src/index.ts',
+    requires: [
+      'ctx.tools',
+      'ctx.systemPrompt',
+      'ctx.sessionContext',
+      'a calling Agent and a selected compaction provider for mutation tools',
+    ],
+    writes: [
+      'tool/call',
+      'compaction/preparation/* during reviewed range preparation',
+      'compaction/* plus one replacement user/message when a preparation commits',
+      'tool/result',
+    ],
+    async mount(ctx) {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(TokenMeter)
+      await ctx.plugin(CompactionDirectory)
+      await ctx.plugin(SessionContextService)
+      await ctx.plugin(ToolSessionContext)
+    },
+    note:
+      'Inspection and checkpoint recall are bounded reads. Range compaction remains a prepare, review or edit, then commit operation; every original stays in the append-only Session log.',
   },
   {
     pkg: '@deepseek-ai/dsh-tool-subagent',

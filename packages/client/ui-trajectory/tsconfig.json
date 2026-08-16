@@ -33,6 +33,9 @@
       "path": "../../compaction/compaction"
     },
     {
+      "path": "../../session/session-context"
+    },
+    {
       "path": "../../runtime-diagnostics/invariants"
     }
   ]
