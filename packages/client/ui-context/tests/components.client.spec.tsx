@@ -2,11 +2,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import type { ContextUnitDetail } from '@deepseek-ai/dsh-session-context/types'
+import type { ContextUnit, ContextUnitDetail } from '@deepseek-ai/dsh-session-context/types'
 import { ContextEditor } from '../src/client/ContextEditor.tsx'
 import { ContextMeterAction } from '../src/client/ContextMeterAction.tsx'
 import { ContextPreparationPanel } from '../src/client/ContextPreparationPanel.tsx'
 import { ContextUnitDetail as UnitDetail } from '../src/client/ContextUnitDetail.tsx'
+import { ContextUnitRow } from '../src/client/ContextView.tsx'
 import { ContextRewriteNode } from '../src/client/context-rewrite-node.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { ContextMeterActionProps } from '../src/client/slots.ts'
@@ -16,6 +17,57 @@ afterEach(cleanup)
 const t = makeTranslate(zh)
 
 describe('Session Context components', () => {
+  it('exposes an explicit selection check and direct edit action on each editable user prompt', () => {
+    const unit: ContextUnit = {
+      id: 'user-unit' as never,
+      startSeq: 1,
+      endSeq: 1,
+      kind: 'message',
+      role: 'user',
+      tokenCount: 12,
+      preview: 'original prompt',
+      time: 1,
+      balanced: true,
+      editable: true,
+    }
+    const select = vi.fn()
+    const clear = vi.fn()
+    const edit = vi.fn()
+    const detail = vi.fn()
+    const view = render(<ContextUnitRow
+      unit={unit}
+      selected={false}
+      editDisabled={false}
+      t={t}
+      onSelect={select}
+      onClearSelection={clear}
+      onEdit={edit}
+      onDetail={detail}
+    />)
+
+    const check = screen.getByRole('button', { name: '选择用户 #1' })
+    fireEvent.click(check)
+    fireEvent.click(check, { shiftKey: true })
+    expect(select.mock.calls).toEqual([[false], [true]])
+    fireEvent.click(screen.getByRole('button', { name: '编辑这条用户提示词' }))
+    expect(edit).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: '查看完整内容' }))
+    expect(detail).toHaveBeenCalledOnce()
+
+    view.rerender(<ContextUnitRow
+      unit={unit}
+      selected
+      editDisabled={false}
+      t={t}
+      onSelect={select}
+      onClearSelection={clear}
+      onEdit={edit}
+      onDetail={detail}
+    />)
+    fireEvent.click(screen.getByRole('button', { name: '清除选择' }))
+    expect(clear).toHaveBeenCalledOnce()
+  })
+
   it('opens the Context view from the occupancy action and closes the popover', () => {
     const openContext = vi.fn()
     const close = vi.fn()

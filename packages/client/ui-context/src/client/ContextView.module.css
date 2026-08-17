@@ -147,7 +147,7 @@
 
 .unit {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 36px;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
   border: 1px solid transparent;
   border-radius: 10px;
   background: var(--dsw-alias-bg-layer-1);
@@ -163,11 +163,38 @@
 }
 
 .unitSelect,
-.detailButton {
+.selectionToggle,
+.rowAction {
   border: 0;
   background: transparent;
   color: inherit;
   cursor: pointer;
+}
+
+.selectionToggle {
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+
+.selectionMark {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 5px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary-inverted);
+}
+
+.selectionToggle:hover .selectionMark {
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.selectionToggleSelected .selectionMark {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-primary);
 }
 
 .unitSelect {
@@ -218,15 +245,30 @@
   white-space: nowrap;
 }
 
-.detailButton {
+.unitActions {
+  display: flex;
+}
+
+.rowAction {
   display: grid;
   place-items: center;
+  width: 36px;
   border-left: 1px solid var(--dsw-alias-border-l3);
   color: var(--dsw-alias-label-tertiary);
 }
 
+.rowAction:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary);
+}
+
+.rowAction:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .unitSelect:focus-visible,
-.detailButton:focus-visible {
+.selectionToggle:focus-visible,
+.rowAction:focus-visible {
   outline: 2px solid var(--dsw-alias-state-business-primary);
   outline-offset: -2px;
 }
@@ -253,6 +295,8 @@
 
 .selectionActions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
 }
 

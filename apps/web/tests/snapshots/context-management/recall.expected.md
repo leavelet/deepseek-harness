@@ -20,10 +20,15 @@
 - strong: ~0
 - text: Estimated total
 - strong: ~183
+- 'button "Select Background context #22"'
 - 'button "Background context Compaction checkpoint #22 About 146 tokens This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established back…"'
 - button "View complete content": •••
+- 'button "Select User #8"'
 - 'button "User #8 About 18 tokens Current request that will be corrected."'
+- button "Edit this user prompt":
+  - img
 - button "View complete content": •••
+- 'button "Select Assistant #10"'
 - 'button "Assistant #10 About 19 tokens Current answer derived from the old request."'
 - button "View complete content": •••
 - complementary "Context unit":

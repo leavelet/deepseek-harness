@@ -3,7 +3,13 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import clsx from 'clsx'
-import { Button, Pill, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import {
+  Button,
+  IconCheckOutline16,
+  IconEditOutline16,
+  Pill,
+  Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ContextUnit, ContextUnitDetail, ContextUnitId } from '@deepseek-ai/dsh-session-context/types'
 // Type-only: projection key merges for request-envelope and capacity figures.
 import type {} from '@deepseek-ai/dsh-token-meter/client'
@@ -62,22 +68,49 @@ function kindLabel(unit: ContextUnit, t: ContextViewProps['t']): string | null {
 }
 
 /** Render one virtualized unit row. */
-function UnitRow({
+export function ContextUnitRow({
   unit,
   selected,
+  editDisabled,
   t,
   onSelect,
+  onClearSelection,
+  onEdit,
   onDetail,
 }: {
   unit: ContextUnit
   selected: boolean
+  editDisabled: boolean
   t: ContextViewProps['t']
   onSelect: (extend: boolean) => void
+  onClearSelection: () => void
+  onEdit: (() => void) | undefined
   onDetail: () => void
 }) {
   const kind = kindLabel(unit, t)
+  const sequence = `${unit.startSeq}${unit.endSeq === unit.startSeq ? '' : `–${unit.endSeq}`}`
   return (
     <div className={clsx(css.unit, selected && css.unitSelected)} data-context-unit={unit.id}>
+      <Tooltip label={selected ? t('selection.clear') : t('unit.select', {
+        role: roleLabel(unit, t),
+        seq: sequence,
+      })} side="top" delayMs={300}>
+        <button
+          type="button"
+          className={clsx(css.selectionToggle, selected && css.selectionToggleSelected)}
+          aria-label={selected ? t('selection.clear') : t('unit.select', {
+            role: roleLabel(unit, t),
+            seq: sequence,
+          })}
+          aria-pressed={selected}
+          onClick={(event) => {
+            if (selected && !event.shiftKey) onClearSelection()
+            else onSelect(event.shiftKey)
+          }}
+        >
+          <span className={css.selectionMark}>{selected && <IconCheckOutline16 size={12} />}</span>
+        </button>
+      </Tooltip>
       <button
         type="button"
         className={css.unitSelect}
@@ -87,14 +120,29 @@ function UnitRow({
         <span className={css.unitTopline}>
           <span className={css.role}>{roleLabel(unit, t)}</span>
           {kind !== null && <span className={css.kind}>{kind}</span>}
-          <span className={css.seq}>{`#${unit.startSeq}${unit.endSeq === unit.startSeq ? '' : `–${unit.endSeq}`}`}</span>
+          <span className={css.seq}>{`#${sequence}`}</span>
           <span className={css.tokens}>{t('unit.tokens', { tokens: formatTokens(unit.tokenCount) })}</span>
         </span>
         <span className={css.preview}>{unit.preview}</span>
       </button>
-      <Tooltip label={t('unit.details')} side="top" delayMs={300}>
-        <button type="button" className={css.detailButton} aria-label={t('unit.details')} onClick={onDetail}>•••</button>
-      </Tooltip>
+      <div className={css.unitActions}>
+        {onEdit !== undefined && (
+          <Tooltip label={t('unit.editPrompt')} side="top" delayMs={300}>
+            <button
+              type="button"
+              className={css.rowAction}
+              aria-label={t('unit.editPrompt')}
+              disabled={editDisabled}
+              onClick={onEdit}
+            >
+              <IconEditOutline16 size={14} />
+            </button>
+          </Tooltip>
+        )}
+        <Tooltip label={t('unit.details')} side="top" delayMs={300}>
+          <button type="button" className={css.rowAction} aria-label={t('unit.details')} onClick={onDetail}>•••</button>
+        </Tooltip>
+      </div>
     </div>
   )
 }
@@ -355,11 +403,14 @@ export function ContextView({
                     className={css.virtualRow}
                     style={{ transform: `translateY(${virtual.start}px)` }}
                   >
-                    <UnitRow
+                    <ContextUnitRow
                       unit={unit}
                       selected={isSelected}
+                      editDisabled={running || removed || controller.rewriteUnitId !== null}
                       t={t}
                       onSelect={(extend) => { actions.select(unit.id, extend) }}
+                      onClearSelection={actions.clearSelection}
+                      onEdit={unit.editable ? () => { void openEditor(unit) } : undefined}
                       onDetail={() => { actions.showDetail(unit.id) }}
                     />
                   </div>
@@ -379,6 +430,19 @@ export function ContextView({
               <Button size="sm" variant="ghost" onClick={() => { actions.clearSelection() }}>
                 {t('selection.clear')}
               </Button>
+              {selection.end < units.length - 1 && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const first = units[selection.start]
+                    const last = units.at(-1)
+                    if (first !== undefined && last !== undefined) actions.selectRange(first.id, last.id)
+                  }}
+                >
+                  {t('selection.toEnd')}
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="outline"

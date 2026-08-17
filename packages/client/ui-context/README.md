@@ -10,11 +10,11 @@ Context appears between Chat and Trajectory. The header shows the current Contex
 
 The unit list is virtualized and initially reads a bounded tail page. Each row shows role, non-default kind, durable seq span, estimated tokens, and a bounded preview. “Load earlier context” prepends a page only while it still joins the same generation; otherwise the controller refreshes the current tail.
 
-Click one row to select it. Shift-click another row to select the contiguous range between them. The selection bar reports unit and token totals. A range containing an unfinished tool exchange cannot be compacted.
+Each row starts with a visible selection check. Click the check or row to choose one unit, Shift-click another row to extend the contiguous range, or use “Select from here to end” to extend the first selected unit through the current Context tail. The selection bar reports unit and token totals. A range containing an unfinished tool exchange cannot be compacted.
 
 ### Edit and continue
 
-An editable user row opens a dialog populated from a point read. “Save and continue” replaces that row through the current tail and starts a model turn from the corrected Context. “Save without continuing” commits the same replacement without starting a turn.
+Every editable user prompt has a direct edit action. It opens a dialog populated from a point read. “Save and continue” replaces that row through the current tail and starts a model turn from the corrected Context. “Save without continuing” commits the same replacement without starting a turn. Assistant messages, background injections, checkpoints, and tool exchanges remain read-only.
 
 “Patch this item only” retains later replies. The dialog requires an explicit acknowledgement that those replies were produced from the old value. Images remain Host-authorized; clearing all prose is allowed only when an image remains.
 

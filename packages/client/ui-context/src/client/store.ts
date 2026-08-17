@@ -22,6 +22,7 @@ export interface ContextViewState {
 
 type ContextViewActions = {
   select: (draft: ContextViewState, unitId: ContextUnitId, extend: boolean) => void
+  selectRange: (draft: ContextViewState, startId: ContextUnitId, endId: ContextUnitId) => void
   clearSelection: (draft: ContextViewState) => void
   showDetail: (draft: ContextViewState, unitId: ContextUnitId | null) => void
   beginEdit: (draft: ContextViewState, unitId: ContextUnitId, text: string) => void
@@ -62,6 +63,10 @@ export function createContextViewStore(): EngineStoreHandle<ContextViewState, Co
       select: (draft, unitId, extend) => {
         if (!extend || draft.anchorId === null) draft.anchorId = unitId
         draft.focusId = unitId
+      },
+      selectRange: (draft, startId, endId) => {
+        draft.anchorId = startId
+        draft.focusId = endId
       },
       clearSelection: (draft) => {
         draft.anchorId = null
