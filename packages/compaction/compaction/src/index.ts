@@ -19,10 +19,13 @@ import type {
 
 export type {
   CompactionPreparation,
+  CompactionPreparationAttempt,
   CompactionPreparationCall,
   CompactionPreparationChunk,
+  CompactionPreparationPlan,
   CompactionPreparationProgress,
   CompactionPreparationRequest,
+  CompactionPreparationStage,
   CompactionResult,
 } from './types.ts'
 export { CompactionId, CompactionPreparationId } from './brand.ts'
@@ -192,7 +195,7 @@ export abstract class CompactionEngine extends Service {
    * @param request - exact selected span, pricing, digest, and optional preservation brief.
    * @param agent - Agent whose scoped provider and Session own the preparation.
    * @param signal - cancellation forwarded to every provider call.
-   * @param onProgress - called after each successful map or reduction call.
+   * @param onProgress - called for the capacity plan, each call attempt, and each successful completion.
    * @returns deterministic chunks, every call result, and the final generated summary.
    */
   abstract prepareRegion(

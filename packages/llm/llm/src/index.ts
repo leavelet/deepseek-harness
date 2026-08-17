@@ -656,10 +656,25 @@ export class LlmRuntime extends Service {
     // negative capability downstream preflights act on (image admission).
     const inputModalities = this.detachedModalities(resolved.inputModalities)
     const defaultMaxTokens = resolved.defaultMaxTokens
+    const maxOutputTokens = resolved.maxOutputTokens
+    if (maxOutputTokens !== undefined
+      && (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens <= 0)) {
+      throw new LlmError(
+        `adapter returned invalid maximum output tokens for provider "${provider}" model "${model}"`,
+        'INVALID_MODEL_MAX_OUTPUT_TOKENS',
+      )
+    }
     if (defaultMaxTokens !== undefined
       && (!Number.isSafeInteger(defaultMaxTokens) || defaultMaxTokens <= 0)) {
       throw new LlmError(
         `adapter returned invalid default maxTokens for provider "${provider}" model "${model}"`,
+        'INVALID_MODEL_MAX_TOKENS',
+      )
+    }
+    if (defaultMaxTokens !== undefined && maxOutputTokens !== undefined
+      && defaultMaxTokens > maxOutputTokens) {
+      throw new LlmError(
+        `adapter returned default maxTokens above the maximum output for provider "${provider}" model "${model}"`,
         'INVALID_MODEL_MAX_TOKENS',
       )
     }
@@ -670,6 +685,7 @@ export class LlmRuntime extends Service {
       ...resolved.description === undefined ? {} : { description: resolved.description },
       ...inputModalities === undefined ? {} : { inputModalities },
       ...context === undefined ? {} : { context: { contextWindow: context.contextWindow } },
+      ...maxOutputTokens === undefined ? {} : { maxOutputTokens },
       ...defaultMaxTokens === undefined ? {} : { defaultMaxTokens },
     }
     const reasoning = resolved.reasoning

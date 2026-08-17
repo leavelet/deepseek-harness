@@ -15,7 +15,8 @@ Compaction extends [`SessionEventMap`](session.md) with lock, summary, pruning, 
 | `compaction/start`, `compaction/summary`, `compaction/end` | Standard lock bracket, safe summary and call envelope, exact shadowed membership and price, and successful or failed close. Optional `preparationId` correlates a reviewed commit. |
 | `compaction/prune` | Shadow price immediately preceding one model-free tool-result replacement. |
 | `compaction/preparation/requested` | Stable selected-span endpoints, membership, digest, token price, unit count, and optional preservation brief. |
-| `compaction/preparation/call` | One completed map or reduce provider call with its summary, route, usage, and source chunk indexes. |
+| `compaction/preparation/planned`, `attempted` | Capacity-derived direct or map/reduce strategy, initial chunks, and one exact provider call envelope before streaming starts. |
+| `compaction/preparation/call` | One completed direct, map, or reduce provider call with its summary, route, usage, and source chunk indexes. |
 | `compaction/preparation/ready`, `edited`, `failed`, `discarded` | Generated chunk plan and summary, latest review edit, terminal preparation failure, or review discard. |
 
 The lock brackets the **whole** operation: `compaction/start` is appended first, then summarization, the `compaction/summary` record, and the `user/message` replacement all land, and only then `compaction/end`. Releasing the lock last turns a crash mid-operation into a detectable orphaned lock (a `compaction/start` with no matching `compaction/end`) rather than a `compaction/end` that falsely claims compaction finished.
@@ -76,10 +77,30 @@ interface CompactionPreparationRequest {
 ```
 
 ```ts type-equiv
-/** One deterministic map input or reducer input in a range preparation. */
+/** Summarizer stage for one reviewed range preparation request. */
+type CompactionPreparationStage = 'direct' | 'map' | 'reduce'
+```
+
+```ts type-equiv
+/** Capacity-derived plan recorded before a range preparation makes provider calls. */
+interface CompactionPreparationPlan {
+  strategy: 'direct' | 'map-reduce'
+  provider: string
+  model: string
+  contextWindow: number
+  modelMaxOutputTokens?: number
+  desiredOutputTokens: number
+  outputTokenCap: number
+  directInputTokens: number
+  inputTokenBudget: number
+}
+```
+
+```ts type-equiv
+/** One deterministic direct, map, or reducer input in a range preparation. */
 interface CompactionPreparationChunk {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   startSeq: number
   endSeq: number
   part: number
@@ -90,10 +111,23 @@ interface CompactionPreparationChunk {
 ```
 
 ```ts type-equiv
+/** One provider call recorded before its stream starts. */
+interface CompactionPreparationAttempt {
+  index: number
+  stage: CompactionPreparationStage
+  chunkIndexes: number[]
+  inputTokens: number
+  provider: string
+  model: string
+  maxTokens: number
+}
+```
+
+```ts type-equiv
 /** One completed summarizer call, recorded independently of its completion order. */
 type CompactionPreparationCall = {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   chunkIndexes: number[]
   summary: ContentBlock[]
   provider: string
@@ -116,7 +150,7 @@ interface CompactionPreparation {
 }
 ```
 
-Preparation is durable review state, not a surface mutation. The caller records `requested` before provider work, records each `call`, then records `ready`; edits replace only the review candidate. Commit revalidates the request and uses the ordinary bracket.
+Preparation is durable review state, not a surface mutation. The caller records `requested`, then the capacity plan, each attempt, each completed call, and finally `ready`; edits replace only the review candidate. Direct fit is decided from the complete position-local request plus its dynamic output cap. Commit revalidates the request and uses the ordinary bracket.
 
 ## The service
 
@@ -127,7 +161,7 @@ Automatic callers state why policy is running; implementations may treat confirm
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` exposes automatic `compactIfNeeded`, idle `compactNow`, explicit `compactRegion`, read-only `prepareRegion`, and revalidated `commitPrepared`. `compactNow()` runs as agent maintenance between turns and writes a standalone `turn: null` bracket. `commitPrepared()` accepts either idle admission or the caller's already-open turn. Every backend creates replacement message sources with `compactCheckpointSource()`. Implementations forward cancellation to provider work. The seam owns no pricing API: [`ctx.tokenMeter`](token-meter.md) owns estimation and positional ranges, while `dsh-compaction-basic` owns retention, event sequencing, map/reduce summarization, and configuration.
+`CompactionEngine` exposes automatic `compactIfNeeded`, idle `compactNow`, explicit `compactRegion`, read-only `prepareRegion`, and revalidated `commitPrepared`. `compactNow()` runs as agent maintenance between turns and writes a standalone `turn: null` bracket. `commitPrepared()` accepts either idle admission or the caller's already-open turn. Every backend creates replacement message sources with `compactCheckpointSource()`. Implementations forward cancellation to provider work. The seam owns no pricing API: [`ctx.tokenMeter`](token-meter.md) owns estimation and positional ranges, while `dsh-compaction-basic` owns retention, event sequencing, direct-fit planning, map/reduce fallback, and configuration.
 
 Providers register with `ctx.compactions`; `CompactionDirectory.resolve(agent)` selects the exact Agent-scoped provider and otherwise uses a process fallback. This lets Session Context commit through the provider mounted by the Agent preset instead of assuming one root implementation.
 
@@ -259,7 +293,7 @@ abstract compactRegion( start: number, end: number, agent: CompactionAgentContex
  * @param request - exact selected span, pricing, digest, and optional preservation brief.
  * @param agent - Agent whose scoped provider and Session own the preparation.
  * @param signal - cancellation forwarded to every provider call.
- * @param onProgress - called after each successful map or reduction call.
+ * @param onProgress - called for the capacity plan, each call attempt, and each successful completion.
  * @returns deterministic chunks, every call result, and the final generated summary.
  */
 abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>
@@ -281,7 +315,7 @@ abstract commitPrepared( preparation: CompactionPreparation, summary: readonly i
 
 Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:109`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:112`](../../packages/compaction/compaction/src/index.ts)
 
 <a id="ctxcompactions--compactiondirectory"></a>
 

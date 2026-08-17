@@ -16,13 +16,13 @@
 - **保留**：压缩最旧的完整表层单元，同时保留近期尾部，并通过 [`dsh-compaction` 边界 helper](../compaction/README.md#tool-pairing-boundaries) 将切分点调整到工具调用／结果配对平衡的位置。轮次边界不会保护失控轮次内的旧步骤。尚未闭合且不可分的尾部会在闭合前拒绝压缩。当闭合的超大工具单元以文本型结果为可移除主体时，可选 pruner 可以修复它；不可分的非工具单元与不可剪枝的工具剩余部分不在范围内。
 - **收敛**：最多按 `compactionRetries` 重试头部检查点压缩；拒绝不能缩小源内容的摘要，如果重试仍无法回到阈值以下，则抛出异常。
 - **摘要**：直接 `llm/stream` 调用使用已配置的提供方／模型对与上限，回退到最新已记录请求目标，然后再回退到 agent（智能体）目标，而不运行仅用于 agent loop 的 `agent/request` 扩展点。自动与 `/compact` 调用会回放对话前缀以复用 cache；评审中的中间范围只发送位置局部规范文档，因此成本不会随无关保留历史增长。每次调用都会把 `GenerateOptions.purpose` 设为 `compaction`。只有返回文本进入检查点；图片输出以 `UNSUPPORTED_CONTENT` 失败。
-- **可评审 preparation**：选中的平衡单元形成有界 map 文档；超大文档会在不拆分表层单元的情况下分片，有界并发调用再将它们 reduce 为一份摘要，并返回每次已完成调用供持久评审。Commit 会在打开标准 bracket 前重新校验成员关系、digest、token 价格、平衡与缩减。
+- **可评审 preparation**：后端解析准确摘要模型的组合上下文容量与最大输出能力，根据所选输入推导输出上限，并在提供方工作前记录计划。只要完整所选文档、指令和输出上限能够放入窗口，就只运行一次 `direct` 调用；只有超窗请求才形成有界 `map` 分片与 `reduce` 轮次。每次尝试和完成的调用都会持久化，Commit 会在打开标准 bracket 前重新校验成员关系、digest、token 价格、平衡与缩减。
 - **框定**：替换 user 消息使用 `<compacted-summary>` 标签标记已建立的检查点上下文。原始摘要保留在 `compaction/summary` 事件上，后续自动周期会合并之前的检查点。
 - **生命周期**：所有入口点共享一个先记录标记的区域事务。它会验证范围与活动锁，同步追加 `compaction/start`，准备并等待摘要，重新验证，再追加 `compaction/summary` 和替换，最后恰好进行一次闭合尝试。自动调用和显式范围调用要求数字标识的开放轮次归属，并要求整个表层保持稳定；串行 `agent/pre-step` listener 会在派生请求之前检查压力，而规范提供方溢出则经由 `agent/request-error` 进入，并且只在表层取得持久进展后才允许重试。`compactNow()` 会预留空闲接纳，使用 `turn: null`，允许所选 span 之外追加仅追加上下文，flush 每次已闭合尝试，并在 `finally` 中释放接纳预留。
 - **溢出恢复**：提供方已确认的溢出不需容量元数据。它会绕过常规压力与保留，执行剪枝，再尝试一次最大平衡头部缩减，并留下最新不可分单元。只要 `surface.replaceGeneration` 前进，就允许重试，包括剪枝在后续摘要工作抛出异常前已落地的情况。如果没有替换、目标特定上限已耗尽、已取消，或遇到未知／非规范错误，则保留原始提供方失败。
 - **失败处理**：活动的未匹配 `compaction/start` 是持久锁。位于较新 `session/end-seed` 之前的未匹配标记，是先前生命周期留下的陈旧证据，不会阻塞；位于该边界之后的标记报告 `busy`。摘要和 span 变更失败会以错误闭合，并保持会话表层不变，但日志中仍保留该尝试。闭合失败会有意留下阻塞性的未匹配标记。压力检查中的运行故障会发出警告并继续；只有此前没有替换推进表层时，溢出恢复失败才保留原始提供方错误。完成清理与持久化后，取消仍具有最终决定权。
 
-受保护的 `summarize()` 方法是唯一的子类钩子。基于模板或远程摘要器的子类可以覆盖该方法，同时压力、保留、被引用的源事件、缩减验证与已遮蔽 token 计量仍由 `ctx.tokenMeter` 负责。钩子返回安全摘要，以及完整提供方输出、调用 envelope 和可用时的 usage（`{ summary, rawOutput?, llmStreamCall?, provider, model, maxTokens?, usage? }`）；`llmStreamCall: true` 表示生成该结果时恰好通过此上下文的 `ctx.llm.stream()` 发起了一次调用，且必须提供完整的 `rawOutput`；未带标记的 `rawOutput` 并不能判定调用路径。事务会在 `compaction/summary` 上保留这些字段。
+受保护的 `summarize()` 方法定制提供方工作。不使用 `ctx.llm` 模型元数据的模板摘要器或远程摘要器子类还会覆盖 `resolvePreparationTarget()`；压力、保留、被引用的源事件、缩减验证与已遮蔽 token 计量仍由 `ctx.tokenMeter` 负责。摘要钩子返回安全摘要，以及完整提供方输出、调用 envelope 和可用时的 usage（`{ summary, rawOutput?, llmStreamCall?, provider, model, maxTokens?, usage? }`）；`llmStreamCall: true` 表示生成该结果时恰好通过此上下文的 `ctx.llm.stream()` 发起了一次调用，且必须提供完整的 `rawOutput`；未带标记的 `rawOutput` 并不能判定调用路径。事务会在 `compaction/summary` 上保留这些字段。
 
 ## 配置（`BasicCompactionConfig`）
 
@@ -35,10 +35,12 @@
 | `retainTokens` | 否 | 逐字保留的近期表层绝对预算；与 `retainRatio` 互斥，并且必须低于已解析阈值。 |
 | `summarizationProvider` | 否（默认 `''`） | 与 `summarizationModel` 一起设置；空对会解析为最新已记录请求目标，再回退到 `AgentOptions` 对。 |
 | `summarizationModel` | 否（默认 `''`） | 与 `summarizationProvider` 一起设置；空对会解析为最新已记录请求目标，再回退到 `AgentOptions` 对。 |
-| `maxTokens` | 否（默认 `8192`） | 摘要调用的提供方生成上限；可包含推理 token。 |
+| `maxTokens` | 否（默认 `8192`） | 自动与 `/compact` 摘要的输出上限；可包含推理 token。 |
 | `compactionRetries` | 否（默认 `1`） | 压力仍高于阈值时，在首次尝试后进行的额外尝试次数。 |
 | `maxOverflowRetries` | 否（默认 `1`） | 规范上下文窗口溢出后的最大重试次数；`0` 只禁用恢复。 |
-| `preparationChunkTokens` | 否（默认 `48000`） | 一次可评审范围 map/reduce 调用的最大估算输入 token；必须大于 `maxTokens`。 |
+| `preparationOutputRatio` | 否（默认 `0.25`） | 用作可评审范围默认输出目标的所选输入比例。 |
+| `preparationMinOutputTokens` | 否（默认 `16000`） | 应用模型与上下文上限之前的最小默认输出目标。 |
+| `preparationMaxOutputTokens` | 否（默认 `128000`） | 应用模型与上下文上限之前的最大默认输出目标。 |
 | `preparationConcurrency` | 否（默认 `2`） | 可评审范围 preparation 期间同时活跃的提供方调用上限。 |
 | `modelPolicies` | 否（默认 `[]`） | 精确的 `{ provider, model, ...partialPolicy }` 覆盖；匹配使用两个字段，不依赖 `listModels()`。 |
 | `auto` | 否（默认 `true`） | 注册步骤边界压力与溢出恢复 listener。设为 `false` 则仅手动执行。 |
@@ -166,7 +168,7 @@ Rules:
 
 #### Token 影响
 
-所选范围按 `preparationChunkTokens` 拆分；map 与 reduction 调用都使用已配置的 `maxTokens` 输出上限。系统可能需要多次调用，但绝不会包含无关 Context。Commit 前，preparation 不增加任何对话消息。
+所选范围先得到默认输出目标 `min(preparationMaxOutputTokens, max(preparationMinOutputTokens, ceil(selectedTokens × preparationOutputRatio)))`，再受准确模型声明的最大输出限制。如果完整的位置局部请求加上该输出能够放入模型的组合上下文窗口，系统只运行一次 `direct` 调用；否则 map/reduce 使用可收敛的上限与按容量推导的输入分片。系统绝不会包含无关 Context；Commit 前，preparation 不增加任何对话消息。
 
 #### KV Cache 影响
 
@@ -178,4 +180,4 @@ Rules:
 - **溢出分类由适配器维护**：提供方措辞可能改变；两个 DeepSeek 适配器将当前可识别的上下文限制失败规范化为 `CONTEXT_WINDOW_EXCEEDED`。
 - **部分不可分单元与仅 envelope 溢出仍不在表层压缩范围内**：恢复无法缩减系统／工具／前缀、拆分不可分的非工具节点，或修复不可剪枝剩余部分仍超出窗口的工具单元。可选 pruner 可以缩减原本不可分工具对内的文本型工具结果主体。
 - **`compactRegion` 要求存在未结束的轮次**：在完全关闭的会话上手动调用会抛出异常（「no open turn」），而不是执行压缩。
-- **摘要失败会保留最新持久表层**：任何替换前，自动路径会记录警告，并携带完整超预算历史继续。如果剪枝已落地，后续摘要失败会从该持久剪枝表层继续。因达到 `maxTokens` 而发生的摘要截断（隐藏推理 token 可能会耗尽该额度）遵循同一规则。
+- **摘要失败会保留最新持久表层**：任何替换前，自动路径会记录警告，并携带完整超预算历史继续。如果剪枝已落地，后续摘要失败会从该持久剪枝表层继续。因达到自动 `maxTokens` 或可评审 preparation 的有效输出上限而发生的摘要截断（隐藏推理 token 可能会耗尽该额度）遵循同一规则。

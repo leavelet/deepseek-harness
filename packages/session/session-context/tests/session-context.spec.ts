@@ -6,12 +6,14 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import { CompactionId, CompactionPreparationId, compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import CompactionDirectory from '@deepseek-ai/dsh-compaction/src/directory.ts'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import SessionContextService from '@deepseek-ai/dsh-session-context'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+
+const MAX_TOKENS_REPLY = '__max_tokens__'
 
 class ScriptedAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
@@ -20,12 +22,22 @@ class ScriptedAdapter extends LlmAdapter {
     super()
   }
 
+  override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    return Promise.resolve({
+      provider,
+      id: model,
+      name: model,
+      context: { contextWindow: 1_000_000 },
+      maxOutputTokens: 256_000,
+    })
+  }
+
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(options)
     const text = this.replies[this.requests.length - 1] ?? 'ok'
     yield { type: 'block-start', index: 0, blockType: 'text' }
-    yield { type: 'text-delta', index: 0, text }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    yield { type: 'text-delta', index: 0, text: text === MAX_TOKENS_REPLY ? 'partial summary' : text }
+    yield { type: 'finish', reason: { kind: text === MAX_TOKENS_REPLY ? 'max-tokens' : 'stop' } }
   }
 }
 
@@ -44,7 +56,6 @@ async function harness(replies: readonly string[] = ['answer']): Promise<{
   await ctx.plugin(SessionContextService, { previewChars: 64 })
   await ctx.plugin(BasicCompactionEngine, {
     auto: false,
-    preparationChunkTokens: 10_000,
     preparationConcurrency: 2,
   })
   await ctx.plugin(AgentLoop, { agents: [] })
@@ -225,6 +236,14 @@ describe('SessionContextService', () => {
       status: 'ready',
       unitCount: 2,
       summarySource: 'generated',
+      plan: {
+        strategy: 'direct',
+        provider: 'mock',
+        model: 'mock',
+        contextWindow: 1_000_000,
+        modelMaxOutputTokens: 256_000,
+      },
+      attemptedCalls: 1,
       completedCalls: 1,
     })
     expect(agent.session.surface.replaceGeneration).toBe(generation)
@@ -266,6 +285,42 @@ describe('SessionContextService', () => {
       summarySource: 'human',
       compactionId: committed.compactionId,
     })
+  })
+
+  it('keeps the model plan and attempted call visible when summary generation fails', async () => {
+    const { ctx } = await harness(['answer', MAX_TOKENS_REPLY])
+    const agent = ctx.agentLoop.create(SessionId('failed-range-context'), { provider: 'mock', model: 'mock' })
+    prompt(agent, 'context to summarize')
+    await agent.whenIdle()
+    const before = await ctx.sessionContext.inspect(agent, {}, new AbortController().signal)
+
+    const failed = await ctx.sessionContext.prepare(agent, {
+      startUnitId: before.units[0]!.id,
+      endUnitId: before.units.at(-1)!.id,
+    }, new AbortController().signal)
+
+    expect(failed).toMatchObject({
+      status: 'failed',
+      attemptedCalls: 1,
+      completedCalls: 0,
+      chunkCount: 1,
+      plan: {
+        strategy: 'direct',
+        provider: 'mock',
+        model: 'mock',
+        outputTokenCap: 16_000,
+      },
+    })
+    expect(failed.error).toContain('summarization truncated at the token cap')
+    expect([...agent.session.readLog().valuesOf([
+      'compaction/preparation/planned',
+      'compaction/preparation/attempted',
+      'compaction/preparation/failed',
+    ])].map(event => event.type)).toEqual([
+      'compaction/preparation/planned',
+      'compaction/preparation/attempted',
+      'compaction/preparation/failed',
+    ])
   })
 
   it('reads and searches nested checkpoint originals with bounded opaque cursors', async () => {

@@ -35,8 +35,13 @@ import {
   selectCompactableRange,
 } from './region.ts'
 import { prepareSurfaceRegion } from './preparation.ts'
-import { summarizeWithLlm } from './summarizer.ts'
-import type { SummarizationInput, SummaryResult } from './summarizer.ts'
+import { resolveSummarizationTarget, summarizeWithLlm } from './summarizer.ts'
+import type {
+  SummarizationInput,
+  SummarizationTarget,
+  SummaryConfig,
+  SummaryResult,
+} from './summarizer.ts'
 import type {
   BasicCompactionConfig,
   ModelCompactPolicyConfig,
@@ -54,7 +59,20 @@ export type {
 } from './types.ts'
 
 /** The region transaction's view of this service's dynamically dispatched summarizer. */
-type RegionSummarize = (input: SummarizationInput, agent: Agent, signal?: AbortSignal) => Promise<SummaryResult>
+type RegionSummarize = (
+  input: SummarizationInput,
+  agent: Agent,
+  signal?: AbortSignal,
+  maxTokens?: number,
+) => Promise<SummaryResult>
+
+/** Resolved summarization capacity used to plan reviewed range calls. */
+interface PreparationTarget {
+  readonly provider: string
+  readonly model: string
+  readonly contextWindow: number
+  readonly maxOutputTokens?: number
+}
 
 /** Resolve the exact provider/model durably routed for the latest request. */
 function routedTarget(
@@ -86,7 +104,8 @@ const summarizationModelSchema = z.string()
 const maxTokensSchema = z.number().step(1).min(1)
 const compactionRetriesSchema = z.number().step(1).min(0)
 const maxOverflowRetriesSchema = z.number().step(1).min(0)
-const preparationChunkTokensSchema = z.number().step(1).min(1)
+const preparationOutputRatioSchema = z.number().min(Number.MIN_VALUE).max(1)
+const preparationOutputTokensSchema = z.number().step(1).min(1)
 const preparationConcurrencySchema = z.number().step(1).min(1)
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
@@ -100,7 +119,9 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
-  preparationChunkTokens: preparationChunkTokensSchema,
+  preparationOutputRatio: preparationOutputRatioSchema,
+  preparationMinOutputTokens: preparationOutputTokensSchema,
+  preparationMaxOutputTokens: preparationOutputTokensSchema,
   preparationConcurrency: preparationConcurrencySchema,
 })
 
@@ -124,7 +145,9 @@ export class BasicCompactionEngine extends CompactionEngine {
     maxTokens: maxTokensSchema,
     compactionRetries: compactionRetriesSchema,
     maxOverflowRetries: maxOverflowRetriesSchema,
-    preparationChunkTokens: preparationChunkTokensSchema,
+    preparationOutputRatio: preparationOutputRatioSchema,
+    preparationMinOutputTokens: preparationOutputTokensSchema,
+    preparationMaxOutputTokens: preparationOutputTokensSchema,
     preparationConcurrency: preparationConcurrencySchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
@@ -245,18 +268,58 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
    * @param agent - supplies routed-model history, fallback model, and session id.
    * @param signal - optional cancellation forwarded to the adapter.
+   * @param maxTokens - optional operation-specific output cap.
+   * @param targetOverride - optional stable provider/model route for a reviewed preparation.
    * @returns safe text summary blocks and the exact auxiliary call envelope and output.
    */
   protected async summarize(
     input: SummarizationInput,
     agent: Agent,
     signal?: AbortSignal,
+    maxTokens?: number,
+    targetOverride?: SummarizationTarget,
   ): Promise<SummaryResult> {
     const target = conversationTarget(agent)
     const config = target === undefined
       ? this.config
       : resolveTargetPolicy(this.config, target)
-    return summarizeWithLlm(this.ctx, config, input, agent, signal)
+    const effective = targetOverride === undefined
+      ? config
+      : {
+        ...config,
+        summarizationProvider: targetOverride.provider,
+        summarizationModel: targetOverride.model,
+      }
+    return summarizeWithLlm(this.ctx, effective, input, agent, signal, maxTokens ?? config.maxTokens)
+  }
+
+  /**
+   * Resolve the exact summarization model capacity used for reviewed ranges.
+   * A subclass whose summarizer does not use `ctx.llm` overrides this together
+   * with {@link BasicCompactionEngine.summarize}.
+   * @param config - effective policy that selects the summarization route.
+   * @param agent - owner supplying durable and fallback routes.
+   * @param signal - cancellation for adapter-owned metadata lookup.
+   * @returns the exact route, context capacity, and optional output capability.
+   */
+  protected async resolvePreparationTarget(
+    config: SummaryConfig,
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<PreparationTarget> {
+    const target = resolveSummarizationTarget(config, agent)
+    const model = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    const contextWindow = model.context?.contextWindow
+    if (contextWindow === undefined) {
+      throw new Error(
+        `range compaction requires context capacity for ${target.provider}/${target.model}`,
+      )
+    }
+    return {
+      ...target,
+      contextWindow,
+      ...model.maxOutputTokens === undefined ? {} : { maxOutputTokens: model.maxOutputTokens },
+    }
   }
 
   /**
@@ -434,7 +497,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /** Prepare one reviewed range without changing its current surface membership. */
-  override prepareRegion(
+  override async prepareRegion(
     request: CompactionPreparationRequest,
     agent: Agent,
     signal: AbortSignal,
@@ -442,11 +505,21 @@ export class BasicCompactionEngine extends CompactionEngine {
   ): Promise<CompactionPreparation> {
     const target = conversationTarget(agent)
     const policy = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
+    const preparationTarget = await this.resolvePreparationTarget(policy, agent, signal)
     return prepareSurfaceRegion({
       meter: this.ctx.tokenMeter,
-      chunkTokens: policy.preparationChunkTokens,
+      target: preparationTarget,
+      outputRatio: policy.preparationOutputRatio,
+      minOutputTokens: policy.preparationMinOutputTokens,
+      maxOutputTokens: policy.preparationMaxOutputTokens,
       concurrency: policy.preparationConcurrency,
-      summarize: (input, owner, abort) => this.summarize(input, owner, abort),
+      summarize: (input, maxTokens, owner, abort) => this.summarize(
+        input,
+        owner,
+        abort,
+        maxTokens,
+        preparationTarget,
+      ),
     }, request, agent, signal, onProgress)
   }
 

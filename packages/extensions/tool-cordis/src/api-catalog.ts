@@ -497,7 +497,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>',
         description: 'Summarize one stable selected range without changing the Session surface. The caller records the request before invoking this method and durably records every progress item before review begins.',
-        parameters: [{ name: 'request', description: 'exact selected span, pricing, digest, and optional preservation brief.' }, { name: 'agent', description: 'Agent whose scoped provider and Session own the preparation.' }, { name: 'signal', description: 'cancellation forwarded to every provider call.' }, { name: 'onProgress', description: 'called after each successful map or reduction call.' }],
+        parameters: [{ name: 'request', description: 'exact selected span, pricing, digest, and optional preservation brief.' }, { name: 'agent', description: 'Agent whose scoped provider and Session own the preparation.' }, { name: 'signal', description: 'cancellation forwarded to every provider call.' }, { name: 'onProgress', description: 'called for the capacity plan, each call attempt, and each successful completion.' }],
         returns: 'deterministic chunks, every call result, and the final generated summary.',
       },
       {
@@ -2953,24 +2953,36 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface CompactionPreparation {\n    request: CompactionPreparationRequest;\n    chunks: CompactionPreparationChunk[];\n    calls: CompactionPreparationCall[];\n    summary: ContentBlock[];\n}',
   },
   {
+    name: 'CompactionPreparationAttempt',
+    declaration: 'export interface CompactionPreparationAttempt {\n    index: number;\n    stage: CompactionPreparationStage;\n    chunkIndexes: number[];\n    inputTokens: number;\n    provider: string;\n    model: string;\n    maxTokens: number;\n}',
+  },
+  {
     name: 'CompactionPreparationCall',
-    declaration: 'export type CompactionPreparationCall = {\n    index: number;\n    stage: \'map\' | \'reduce\';\n    chunkIndexes: number[];\n    summary: ContentBlock[];\n    provider: string;\n    model: string;\n    maxTokens?: number;\n    usage?: TokenUsage;\n} & ({\n    rawOutput: ContentBlock[];\n    llmStreamCall: true;\n} | {\n    rawOutput?: ContentBlock[];\n    llmStreamCall?: never;\n});',
+    declaration: 'export type CompactionPreparationCall = {\n    index: number;\n    stage: CompactionPreparationStage;\n    chunkIndexes: number[];\n    summary: ContentBlock[];\n    provider: string;\n    model: string;\n    maxTokens?: number;\n    usage?: TokenUsage;\n} & ({\n    rawOutput: ContentBlock[];\n    llmStreamCall: true;\n} | {\n    rawOutput?: ContentBlock[];\n    llmStreamCall?: never;\n});',
   },
   {
     name: 'CompactionPreparationChunk',
-    declaration: 'export interface CompactionPreparationChunk {\n    index: number;\n    stage: \'map\' | \'reduce\';\n    startSeq: number;\n    endSeq: number;\n    part: number;\n    parts: number;\n    estimatedTokens: number;\n    inputDigest: string;\n}',
+    declaration: 'export interface CompactionPreparationChunk {\n    index: number;\n    stage: CompactionPreparationStage;\n    startSeq: number;\n    endSeq: number;\n    part: number;\n    parts: number;\n    estimatedTokens: number;\n    inputDigest: string;\n}',
   },
   {
     name: 'CompactionPreparationId',
     declaration: 'export type CompactionPreparationId = Branded<\'CompactionPreparationId\'>;',
   },
   {
+    name: 'CompactionPreparationPlan',
+    declaration: 'export interface CompactionPreparationPlan {\n    strategy: \'direct\' | \'map-reduce\';\n    provider: string;\n    model: string;\n    contextWindow: number;\n    modelMaxOutputTokens?: number;\n    desiredOutputTokens: number;\n    outputTokenCap: number;\n    directInputTokens: number;\n    inputTokenBudget: number;\n}',
+  },
+  {
     name: 'CompactionPreparationProgress',
-    declaration: 'export interface CompactionPreparationProgress {\n    kind: \'call\';\n    call: CompactionPreparationCall;\n}',
+    declaration: 'export type CompactionPreparationProgress = {\n    kind: \'planned\';\n    plan: CompactionPreparationPlan;\n    chunks: CompactionPreparationChunk[];\n} | {\n    kind: \'attempt\';\n    attempt: CompactionPreparationAttempt;\n} | {\n    kind: \'call\';\n    call: CompactionPreparationCall;\n};',
   },
   {
     name: 'CompactionPreparationRequest',
     declaration: 'export interface CompactionPreparationRequest {\n    preparationId: CompactionPreparationId;\n    start: number;\n    end: number;\n    shadowedSeqs: number[];\n    shadowedDigest: string;\n    shadowedTokenCount: number;\n    unitCount: number;\n    preservationBrief?: string;\n}',
+  },
+  {
+    name: 'CompactionPreparationStage',
+    declaration: 'export type CompactionPreparationStage = \'direct\' | \'map\' | \'reduce\';',
   },
   {
     name: 'CompactionResult',
@@ -3034,7 +3046,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ContextPreparation',
-    declaration: 'export interface ContextPreparation {\n    readonly preparationId: CompactionPreparationId;\n    readonly status: ContextPreparationStatus;\n    readonly startSeq: number;\n    readonly endSeq: number;\n    readonly unitCount: number;\n    readonly shadowedTokenCount: number;\n    readonly preservationBrief?: string;\n    readonly summary: string;\n    readonly summarySource: \'generated\' | \'human\' | \'model\';\n    readonly completedCalls: number;\n    readonly chunkCount: number;\n    readonly createdAt: number;\n    readonly error?: string;\n    readonly compactionId?: CompactionId;\n}',
+    declaration: 'export interface ContextPreparation {\n    readonly preparationId: CompactionPreparationId;\n    readonly status: ContextPreparationStatus;\n    readonly startSeq: number;\n    readonly endSeq: number;\n    readonly unitCount: number;\n    readonly shadowedTokenCount: number;\n    readonly preservationBrief?: string;\n    readonly summary: string;\n    readonly summarySource: \'generated\' | \'human\' | \'model\';\n    readonly plan?: CompactionPreparationPlan;\n    readonly attemptedCalls?: number;\n    readonly completedCalls: number;\n    readonly chunkCount: number;\n    readonly createdAt: number;\n    readonly error?: string;\n    readonly compactionId?: CompactionId;\n}',
   },
   {
     name: 'ContextPreparationEditRequest',
@@ -3570,7 +3582,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'LlmResolvedModelInfo',
-    declaration: 'export interface LlmResolvedModelInfo extends LlmModelInfo {\n    context?: LlmModelContext;\n    defaultMaxTokens?: number;\n    reasoning?: LlmModelReasoningInfo;\n}',
+    declaration: 'export interface LlmResolvedModelInfo extends LlmModelInfo {\n    context?: LlmModelContext;\n    maxOutputTokens?: number;\n    defaultMaxTokens?: number;\n    reasoning?: LlmModelReasoningInfo;\n}',
   },
   {
     name: 'LlmRuntime',

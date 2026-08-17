@@ -19,9 +19,11 @@ import type {
   CompactionCheckpointSource,
   CompactionId,
   CompactionPreparation,
+  CompactionPreparationAttempt,
   CompactionPreparationCall,
   CompactionPreparationChunk,
   CompactionPreparationId as CompactionPreparationIdType,
+  CompactionPreparationPlan,
   CompactionResult,
 } from '@deepseek-ai/dsh-compaction'
 import type { CompactionDirectory } from '@deepseek-ai/dsh-compaction/directory'
@@ -84,6 +86,9 @@ interface SnapshotIndex {
 interface PreparationState {
   readonly request: SessionEvent<'compaction/preparation/requested'>
   status: ContextPreparation['status']
+  plan?: CompactionPreparationPlan
+  attemptedCalls?: number
+  attempts: CompactionPreparationAttempt[]
   calls: CompactionPreparationCall[]
   chunks: CompactionPreparationChunk[]
   summary: ContentBlock[]
@@ -386,16 +391,35 @@ export class SessionContextService extends TypertRemoteService {
     }
     const requested = agent.session.append('compaction/preparation/requested', preparationRequest)
     await this.ctx.sessions.flush(agent.session)
+    let attemptedCalls = 0
     try {
       const prepared = await engine.prepareRegion(
         requested.data,
         agent,
         signal,
         async (progress) => {
-          agent.session.append('compaction/preparation/call', {
-            preparationId: preparationRequest.preparationId,
-            call: progress.call,
-          })
+          switch (progress.kind) {
+            case 'planned':
+              agent.session.append('compaction/preparation/planned', {
+                preparationId: preparationRequest.preparationId,
+                plan: progress.plan,
+                chunks: progress.chunks,
+              })
+              break
+            case 'attempt':
+              attemptedCalls += 1
+              agent.session.append('compaction/preparation/attempted', {
+                preparationId: preparationRequest.preparationId,
+                attempt: progress.attempt,
+              })
+              break
+            case 'call':
+              agent.session.append('compaction/preparation/call', {
+                preparationId: preparationRequest.preparationId,
+                call: progress.call,
+              })
+              break
+          }
           await this.ctx.sessions.flush(agent.session)
         },
       )
@@ -410,6 +434,7 @@ export class SessionContextService extends TypertRemoteService {
       agent.session.append('compaction/preparation/failed', {
         preparationId: preparationRequest.preparationId,
         error: errorChain(error),
+        attemptedCalls,
       })
       await this.ctx.sessions.flush(agent.session)
       signal.throwIfAborted()
@@ -1313,6 +1338,8 @@ function snippetAt(
 
 const PREPARATION_EVENT_TYPES = [
   'compaction/preparation/requested',
+  'compaction/preparation/planned',
+  'compaction/preparation/attempted',
   'compaction/preparation/call',
   'compaction/preparation/ready',
   'compaction/preparation/edited',
@@ -1334,12 +1361,35 @@ function readPreparationStates(log: SessionLogCut): Map<CompactionPreparationIdT
         states.set(event.data.preparationId, {
           request: event,
           status: 'preparing',
+          attempts: [],
           calls: [],
           chunks: [],
           summary: [],
           summarySource: 'generated',
         })
         break
+      case 'compaction/preparation/planned': {
+        const state = requirePreparationFoldState(states, event.data.preparationId, event.type)
+        if (state.status !== 'preparing' || state.plan !== undefined) {
+          throw new Error(`context preparation "${event.data.preparationId}" was planned from ${state.status}`)
+        }
+        state.plan = event.data.plan
+        state.chunks = event.data.chunks
+        state.attemptedCalls = state.attempts.length
+        break
+      }
+      case 'compaction/preparation/attempted': {
+        const state = requirePreparationFoldState(states, event.data.preparationId, event.type)
+        if (state.status !== 'preparing') {
+          throw new Error(`context preparation "${event.data.preparationId}" attempted a call from ${state.status}`)
+        }
+        if (state.attempts.some(attempt => attempt.index === event.data.attempt.index)) {
+          throw new Error(`context preparation "${event.data.preparationId}" repeated attempt index ${event.data.attempt.index}`)
+        }
+        state.attempts.push(event.data.attempt)
+        state.attemptedCalls = Math.max(state.attemptedCalls ?? 0, state.attempts.length)
+        break
+      }
       case 'compaction/preparation/call': {
         const state = requirePreparationFoldState(states, event.data.preparationId, event.type)
         if (state.status !== 'preparing') {
@@ -1349,6 +1399,7 @@ function readPreparationStates(log: SessionLogCut): Map<CompactionPreparationIdT
           throw new Error(`context preparation "${event.data.preparationId}" repeated call index ${event.data.call.index}`)
         }
         state.calls.push(event.data.call)
+        state.attemptedCalls = Math.max(state.attemptedCalls ?? 0, state.calls.length)
         break
       }
       case 'compaction/preparation/ready': {
@@ -1379,6 +1430,14 @@ function readPreparationStates(log: SessionLogCut): Map<CompactionPreparationIdT
         }
         state.status = 'failed'
         state.error = event.data.error
+        if (event.data.attemptedCalls !== undefined) {
+          if (!Number.isSafeInteger(event.data.attemptedCalls) || event.data.attemptedCalls < 0
+            || event.data.attemptedCalls < state.attempts.length
+            || event.data.attemptedCalls < state.calls.length) {
+            throw new Error(`context preparation "${event.data.preparationId}" has an invalid attempted-call count`)
+          }
+          state.attemptedCalls = event.data.attemptedCalls
+        }
         break
       }
       case 'compaction/preparation/discarded': {
@@ -1451,6 +1510,8 @@ function preparationView(state: PreparationState): ContextPreparation {
       : { preservationBrief: state.request.data.preservationBrief },
     summary: blocksText(state.summary),
     summarySource: state.summarySource,
+    ...state.plan === undefined ? {} : { plan: structuredClone(state.plan) },
+    ...state.attemptedCalls === undefined ? {} : { attemptedCalls: state.attemptedCalls },
     completedCalls: state.calls.length,
     chunkCount: state.chunks.length,
     createdAt: state.request.time,

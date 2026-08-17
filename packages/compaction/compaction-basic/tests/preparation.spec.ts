@@ -14,38 +14,61 @@ import type { SummarizationInput, SummaryResult } from '../src/summarizer.ts'
 
 class PreparationEngine extends BasicCompactionEngine {
   readonly inputs: SummarizationInput[] = []
+  readonly outputCaps: number[] = []
   active = 0
   maxActive = 0
+  contextWindow = 512
+  modelMaxOutputTokens = 32
 
-  protected override async summarize(input: SummarizationInput): Promise<SummaryResult> {
+  protected override async summarize(
+    input: SummarizationInput,
+    _agent: Agent,
+    _signal?: AbortSignal,
+    maxTokens?: number,
+  ): Promise<SummaryResult> {
     this.inputs.push(input)
+    if (maxTokens !== undefined) this.outputCaps.push(maxTokens)
     this.active += 1
     this.maxActive = Math.max(this.maxActive, this.active)
-    await Promise.resolve()
+    await new Promise<void>((resolve) => { setImmediate(resolve) })
     this.active -= 1
     const stage = input.kind === 'range' ? input.stage : 'prefix'
     return {
       summary: [{ type: 'text', text: `${stage} summary ${this.inputs.length}` }],
       provider: 'preparation-test',
       model: 'preparation-test',
+      ...maxTokens === undefined ? {} : { maxTokens },
     }
+  }
+
+  protected override resolvePreparationTarget(): Promise<{
+    provider: string
+    model: string
+    contextWindow: number
+    maxOutputTokens: number
+  }> {
+    return Promise.resolve({
+      provider: 'preparation-test',
+      model: 'preparation-test',
+      contextWindow: this.contextWindow,
+      maxOutputTokens: this.modelMaxOutputTokens,
+    })
   }
 }
 
-function harness(): { ctx: Context; engine: PreparationEngine; agent: Agent } {
+function harness(payloadRepeats = 100): { ctx: Context; engine: PreparationEngine; agent: Agent } {
   const ctx = new Context()
   void new SessionStore(ctx)
   void new TokenMeter(ctx)
   const engine = new PreparationEngine(ctx, {
     auto: false,
     maxTokens: 32,
-    preparationChunkTokens: 128,
     preparationConcurrency: 2,
   })
   const session = ctx.sessions.create(SessionId('prepared-range'))
   for (let index = 0; index < 4; index += 1) {
     session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: `message-${index} ${'payload '.repeat(100)}` }],
+      content: [{ type: 'text', text: `message-${index} ${'payload '.repeat(payloadRepeats)}` }],
       source: { kind: 'user' },
     }), { surfaceOp: 'append' })
   }
@@ -95,11 +118,12 @@ describe('reviewed range preparation', () => {
 
     expect(agent.session.surface.nodes).toEqual(before)
     expect(agent.session.surface.replaceGeneration).toBe(0)
-    expect(prepared.chunks.filter(chunk => chunk.stage === 'map').length).toBeGreaterThan(3)
+    expect(prepared.chunks.filter(chunk => chunk.stage === 'map')).toHaveLength(3)
     expect(prepared.calls.some(call => call.stage === 'reduce')).toBe(true)
-    expect(progress.map(item => item.call.index)).toEqual(
-      [...progress.map(item => item.call.index)].sort((left, right) => left - right),
-    )
+    expect(progress[0]).toMatchObject({ kind: 'planned', plan: { strategy: 'map-reduce' } })
+    expect(progress.filter(item => item.kind === 'attempt')).toHaveLength(prepared.calls.length)
+    expect(progress.filter(item => item.kind === 'call')).toHaveLength(prepared.calls.length)
+    expect(engine.outputCaps.every(cap => cap === 32)).toBe(true)
     expect(engine.maxActive).toBe(2)
     expect(fullMeasure).not.toHaveBeenCalled()
     expect(rangeMeasure).toHaveBeenCalledWith(agent.session, 0, 3)
@@ -127,6 +151,40 @@ describe('reviewed range preparation', () => {
     expect(summary?.data).toMatchObject({
       preparationId: prepared.request.preparationId,
       summarySource: 'human',
+    })
+  })
+
+  it('uses one direct call when the complete selected request and dynamic output cap fit', async () => {
+    const { engine, agent } = harness(25_000)
+    engine.contextWindow = 1_000_000
+    engine.modelMaxOutputTokens = 256_000
+    const progress: CompactionPreparationProgress[] = []
+
+    const prepared = await engine.prepareRegion(
+      request(agent),
+      agent,
+      new AbortController().signal,
+      (item) => {
+        progress.push(item)
+        return Promise.resolve()
+      },
+    )
+
+    const expectedCap = Math.max(16_000, Math.ceil(prepared.request.shadowedTokenCount / 4))
+    expect(prepared.chunks).toHaveLength(1)
+    expect(prepared.chunks[0]).toMatchObject({ stage: 'direct', index: 0 })
+    expect(prepared.calls).toHaveLength(1)
+    expect(prepared.calls[0]).toMatchObject({ stage: 'direct', maxTokens: expectedCap })
+    expect(engine.inputs).toHaveLength(1)
+    expect(engine.outputCaps).toEqual([expectedCap])
+    expect(progress[0]).toMatchObject({
+      kind: 'planned',
+      plan: {
+        strategy: 'direct',
+        contextWindow: 1_000_000,
+        modelMaxOutputTokens: 256_000,
+        outputTokenCap: expectedCap,
+      },
     })
   })
 

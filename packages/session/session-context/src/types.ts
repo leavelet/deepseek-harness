@@ -3,7 +3,12 @@
 import type { ContentBlock } from '@deepseek-ai/dsh-llm/types'
 import type { ContextRunId } from '@deepseek-ai/dsh-agent/brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { CompactionId, CompactionPreparationId, CompactionResult } from '@deepseek-ai/dsh-compaction/types'
+import type {
+  CompactionId,
+  CompactionPreparationId,
+  CompactionPreparationPlan,
+  CompactionResult,
+} from '@deepseek-ai/dsh-compaction/types'
 import type { ContextRewriteId, ContextUnitId } from './brand.ts'
 import type { ContextHistoryCursor } from './brand.ts'
 
@@ -89,6 +94,8 @@ export interface ContextPreparation {
   readonly preservationBrief?: string
   readonly summary: string
   readonly summarySource: 'generated' | 'human' | 'model'
+  readonly plan?: CompactionPreparationPlan
+  readonly attemptedCalls?: number
   readonly completedCalls: number
   readonly chunkCount: number
   readonly createdAt: number

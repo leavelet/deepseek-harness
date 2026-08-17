@@ -60,6 +60,8 @@ interface ContextPreparation {
   readonly preservationBrief?: string
   readonly summary: string
   readonly summarySource: 'generated' | 'human' | 'model'
+  readonly plan?: CompactionPreparationPlan
+  readonly attemptedCalls?: number
   readonly completedCalls: number
   readonly chunkCount: number
   readonly createdAt: number
@@ -68,7 +70,7 @@ interface ContextPreparation {
 }
 ```
 
-`preparing` 与 `ready` 不改变当前表层。`committing` 从标准压缩锁开始；`committed` 关联最终检查点。提供方 preparation 或 bracket 闭合失败会保留为持久 failed 记录。
+`preparing` 与 `ready` 不改变当前表层。可选 plan 会报告准确摘要路由、direct 或 map/reduce 策略、上下文与输入预算以及输出上限；只有早于持久尝试记录的旧数据才省略 `attemptedCalls`。`committing` 从标准压缩锁开始；`committed` 关联最终检查点。提供方 preparation 或 bracket 闭合失败会保留为持久 failed 记录。
 
 ## 同 Session 改写
 
@@ -267,5 +269,5 @@ commitPreparationInTurn( agent: Agent, request: ContextPreparationRef, signal: A
 
 Types: [Agent](core.md) · [CompactionResult](compaction.md)
 
-Source: [`packages/session/session-context/src/index.ts:102`](../../packages/session/session-context/src/index.ts)
+Source: [`packages/session/session-context/src/index.ts:107`](../../packages/session/session-context/src/index.ts)
 <!-- END GENERATED cordis-surface -->

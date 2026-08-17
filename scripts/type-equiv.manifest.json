@@ -1947,7 +1947,22 @@
     },
     {
       "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationStage",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationPlan",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
       "symbol": "CompactionPreparationChunk",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationAttempt",
       "source": "packages/compaction/compaction/src/types.ts"
     },
     {

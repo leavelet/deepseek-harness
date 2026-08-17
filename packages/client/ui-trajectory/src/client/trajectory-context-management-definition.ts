@@ -17,6 +17,8 @@ function matchesContextManagement(event: Parameters<ConversationNodeDefinition['
     case 'agent/context-run/claimed':
     case 'agent/context-run/cancelled':
     case 'compaction/preparation/requested':
+    case 'compaction/preparation/planned':
+    case 'compaction/preparation/attempted':
     case 'compaction/preparation/call':
     case 'compaction/preparation/ready':
     case 'compaction/preparation/edited':

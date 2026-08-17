@@ -15,7 +15,8 @@
 | `compaction/start`、`compaction/summary`、`compaction/end` | 标准锁 bracket、安全摘要与调用 envelope、准确被遮蔽成员和价格，以及成功或失败闭合。可选 `preparationId` 关联评审提交。 |
 | `compaction/prune` | 紧邻一次无模型工具结果替换之前的 shadow price。 |
 | `compaction/preparation/requested` | 稳定所选 span 端点、成员、digest、token 价格、单元数和可选保留说明。 |
-| `compaction/preparation/call` | 一次完成的 map 或 reduce 提供方调用，包括摘要、路由、用量和来源分片索引。 |
+| `compaction/preparation/planned`、`attempted` | 按容量推导的 direct 或 map/reduce 策略、初始分片，以及流开始前的一份准确提供方调用 envelope。 |
+| `compaction/preparation/call` | 一次完成的 direct、map 或 reduce 提供方调用，包括摘要、路由、用量和来源分片索引。 |
 | `compaction/preparation/ready`、`edited`、`failed`、`discarded` | 生成的分片计划与摘要、最新评审编辑、终态 preparation 失败或评审丢弃。 |
 
 锁括住**整个**操作：先追加 `compaction/start`，然后执行摘要生成、写入 `compaction/summary` 记录与 `user/message` 替换，最后才追加 `compaction/end`。最后释放锁意味着操作中途崩溃会表现为可检测的遗留锁（有 `compaction/start` 而无匹配的 `compaction/end`），而非一个虚假声称压缩已完成的 `compaction/end`。
@@ -76,10 +77,30 @@ interface CompactionPreparationRequest {
 ```
 
 ```ts type-equiv
-/** One deterministic map input or reducer input in a range preparation. */
+/** Summarizer stage for one reviewed range preparation request. */
+type CompactionPreparationStage = 'direct' | 'map' | 'reduce'
+```
+
+```ts type-equiv
+/** Capacity-derived plan recorded before a range preparation makes provider calls. */
+interface CompactionPreparationPlan {
+  strategy: 'direct' | 'map-reduce'
+  provider: string
+  model: string
+  contextWindow: number
+  modelMaxOutputTokens?: number
+  desiredOutputTokens: number
+  outputTokenCap: number
+  directInputTokens: number
+  inputTokenBudget: number
+}
+```
+
+```ts type-equiv
+/** One deterministic direct, map, or reducer input in a range preparation. */
 interface CompactionPreparationChunk {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   startSeq: number
   endSeq: number
   part: number
@@ -90,10 +111,23 @@ interface CompactionPreparationChunk {
 ```
 
 ```ts type-equiv
+/** One provider call recorded before its stream starts. */
+interface CompactionPreparationAttempt {
+  index: number
+  stage: CompactionPreparationStage
+  chunkIndexes: number[]
+  inputTokens: number
+  provider: string
+  model: string
+  maxTokens: number
+}
+```
+
+```ts type-equiv
 /** One completed summarizer call, recorded independently of its completion order. */
 type CompactionPreparationCall = {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   chunkIndexes: number[]
   summary: ContentBlock[]
   provider: string
@@ -116,7 +150,7 @@ interface CompactionPreparation {
 }
 ```
 
-Preparation 是持久评审状态，而不是 surface 变更。调用方会在提供方工作前记录 `requested`，记录每次 `call`，再记录 `ready`；编辑只会替换评审候选。Commit 会重新校验请求，并使用普通 bracket。
+Preparation 是持久评审状态，而不是 surface 变更。调用方依次记录 `requested`、容量计划、每次尝试、每次完成调用，最后记录 `ready`；编辑只会替换评审候选。系统根据完整位置局部请求及其动态输出上限判断能否直接放入窗口。Commit 会重新校验请求，并使用普通 bracket。
 
 ## 服务
 
@@ -127,7 +161,7 @@ Preparation 是持久评审状态，而不是 surface 变更。调用方会在�
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` 暴露自动 `compactIfNeeded`、空闲 `compactNow`、显式 `compactRegion`、只读 `prepareRegion` 与重新校验的 `commitPrepared`。`compactNow()` 在轮次之间作为 agent maintenance 运行并写入独立 `turn: null` bracket。`commitPrepared()` 接受空闲准入或调用方已经打开的轮次。每个后端都使用 `compactCheckpointSource()` 创建替换消息来源。实现会把取消转发给提供方工作。该 seam 不拥有计价 API：[`ctx.tokenMeter`](token-meter.md) 负责估算与位置范围，`dsh-compaction-basic` 负责保留、事件顺序、map/reduce 摘要及配置。
+`CompactionEngine` 暴露自动 `compactIfNeeded`、空闲 `compactNow`、显式 `compactRegion`、只读 `prepareRegion` 与重新校验的 `commitPrepared`。`compactNow()` 在轮次之间作为 agent maintenance 运行并写入独立 `turn: null` bracket。`commitPrepared()` 接受空闲准入或调用方已经打开的轮次。每个后端都使用 `compactCheckpointSource()` 创建替换消息来源。实现会把取消转发给提供方工作。该 seam 不拥有计价 API：[`ctx.tokenMeter`](token-meter.md) 负责估算与位置范围，`dsh-compaction-basic` 负责保留、事件顺序、direct-fit 规划、map/reduce fallback 及配置。
 
 提供方会向 `ctx.compactions` 注册；`CompactionDirectory.resolve(agent)` 选择准确 Agent 作用域提供方，否则使用进程 fallback。这样 Session Context 会通过 Agent preset 挂载的提供方提交，而不是假设存在某个根实现。
 
@@ -259,7 +293,7 @@ abstract compactRegion( start: number, end: number, agent: CompactionAgentContex
  * @param request - exact selected span, pricing, digest, and optional preservation brief.
  * @param agent - Agent whose scoped provider and Session own the preparation.
  * @param signal - cancellation forwarded to every provider call.
- * @param onProgress - called after each successful map or reduction call.
+ * @param onProgress - called for the capacity plan, each call attempt, and each successful completion.
  * @returns deterministic chunks, every call result, and the final generated summary.
  */
 abstract prepareRegion( request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>, ): Promise<CompactionPreparation>
@@ -281,7 +315,7 @@ abstract commitPrepared( preparation: CompactionPreparation, summary: readonly i
 
 Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:109`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:112`](../../packages/compaction/compaction/src/index.ts)
 
 <a id="ctxcompactions--compactiondirectory"></a>
 

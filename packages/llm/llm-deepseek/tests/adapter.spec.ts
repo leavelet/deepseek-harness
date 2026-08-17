@@ -667,6 +667,7 @@ describe('plugin registration and config', () => {
         id: 'deepseek-v4-flash',
         name: 'DeepSeek-V4-Flash',
         context: { contextWindow: 1_000_000 },
+        maxOutputTokens: 256_000,
         defaultMaxTokens: 256_000,
         reasoning: {
           efforts: [
@@ -850,11 +851,11 @@ describe('plugin registration and config', () => {
       { id: 'uncapped' },
     ] })
     await expect(adapter.resolveModel('deepseek-official', 'capped'))
-      .resolves.toMatchObject({ defaultMaxTokens: 512 })
+      .resolves.toMatchObject({ maxOutputTokens: 512, defaultMaxTokens: 512 })
     await expect(adapter.resolveModel('deepseek-official', 'uncapped'))
-      .resolves.toMatchObject({ defaultMaxTokens: 4096 })
+      .resolves.toMatchObject({ maxOutputTokens: 4096, defaultMaxTokens: 4096 })
     await expect(adapter.resolveModel('deepseek-official', 'not-in-catalog'))
-      .resolves.toMatchObject({ defaultMaxTokens: 4096 })
+      .resolves.toMatchObject({ maxOutputTokens: 4096, defaultMaxTokens: 4096 })
   })
 
   it('rejects invalid context capacity when apply is called directly', async () => {

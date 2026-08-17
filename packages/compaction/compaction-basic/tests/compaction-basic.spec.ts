@@ -297,7 +297,9 @@ describe('compact configuration and defaults', () => {
       maxTokens: 8192,
       compactionRetries: 1,
       maxOverflowRetries: 1,
-      preparationChunkTokens: 48_000,
+      preparationOutputRatio: 0.25,
+      preparationMinOutputTokens: 16_000,
+      preparationMaxOutputTokens: 128_000,
       preparationConcurrency: 2,
       modelPolicies: [],
       auto: true,
@@ -416,6 +418,11 @@ describe('compact configuration and defaults', () => {
   it('validates common values and pressure-policy invariants', () => {
     const bad = [
       [{ maxTokens: 0 }, /maxTokens/],
+      [{ preparationOutputRatio: 0 }, /preparationOutputRatio/],
+      [{ preparationOutputRatio: 1.1 }, /preparationOutputRatio/],
+      [{ preparationMinOutputTokens: 0 }, /preparationMinOutputTokens/],
+      [{ preparationMaxOutputTokens: 0 }, /preparationMaxOutputTokens/],
+      [{ preparationMinOutputTokens: 33, preparationMaxOutputTokens: 32 }, /must not exceed/],
       [{ compactionRetries: -1 }, /compactionRetries/],
       [{ maxOverflowRetries: -1 }, /maxOverflowRetries/],
       [{ auto: 'yes' }, /auto must be a boolean/],
@@ -462,6 +469,7 @@ describe('compact configuration and defaults', () => {
       [{ modelPolicies: [{ provider: MODEL, model: MODEL }, { provider: MODEL, model: MODEL }] }, /duplicate model policy/],
       [{ models: { [MODEL]: { retainTokens: 10 } } }, /BasicCompactionConfig: unknown key "models"/],
       [{ thresholdRato: 0.5 }, /BasicCompactionConfig: unknown key "thresholdRato"/],
+      [{ preparationChunkTokens: 48_000 }, /BasicCompactionConfig: unknown key "preparationChunkTokens"/],
     ] as Array<[unknown, RegExp]>
 
     for (const [config, pattern] of bad) {

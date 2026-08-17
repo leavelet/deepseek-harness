@@ -11,7 +11,8 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 
-interface SummaryConfig {
+/** Resolved policy fields needed to choose and cap one summarization call. */
+export interface SummaryConfig {
   readonly summarizationProvider: string
   readonly summarizationModel: string
   readonly maxTokens: number
@@ -88,13 +89,25 @@ export interface PrefixSummarizationInput {
 /** Position-local canonical document used by reviewed range compaction. */
 export interface RangeSummarizationInput {
   readonly kind: 'range'
-  readonly stage: 'map' | 'reduce'
+  readonly stage: 'direct' | 'map' | 'reduce'
   readonly document: string
   readonly preservationBrief?: string
 }
 
 /** One prefix-cache or position-local summarization input. */
 export type SummarizationInput = PrefixSummarizationInput | RangeSummarizationInput
+
+/**
+ * Build the exact position-local user message used for a reviewed range call.
+ * @param input - direct, map, or reduce document and preservation brief.
+ * @returns one detached model message suitable for pricing or dispatch.
+ */
+export function rangeSummarizationMessage(input: RangeSummarizationInput): Message {
+  return createUserMessage({
+    content: [{ type: 'text', text: rangeInstruction(input) }],
+    source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
+  })
+}
 
 /** Safe summary content plus the exact auxiliary call envelope recorded with it. */
 export type SummaryResult = {
@@ -119,24 +132,23 @@ export type SummaryResult = {
   }
 )
 
+/** Exact provider/model route used by one summarization call. */
+export interface SummarizationTarget {
+  readonly provider: string
+  readonly model: string
+}
+
 /**
- * Run the default cache-reusing `ctx.llm.stream()` summarization call: replay
- * the conversation prefix, then append the compaction instruction as the final
- * user message so the provider's warm prefix cache is reused.
- * @param ctx - context providing the LLM service.
- * @param config - resolved backend configuration.
- * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
- * @param agent - supplies routed-model history, fallback model, and session id.
- * @param signal - optional cancellation forwarded to the adapter.
- * @returns safe text-only summary blocks and the exact call envelope and output.
+ * Resolve the configured, latest routed, or Agent fallback summarization target.
+ * @param config - resolved compaction policy.
+ * @param agent - supplies the latest durable route and fallback options.
+ * @returns the exact provider/model route.
+ * @throws when no complete route is available.
  */
-export async function summarizeWithLlm(
-  ctx: Context,
+export function resolveSummarizationTarget(
   config: SummaryConfig,
-  input: SummarizationInput,
   agent: Agent,
-  signal?: AbortSignal,
-): Promise<SummaryResult> {
+): SummarizationTarget {
   const latest = agent.session.requestHeader()?.config
   const configured = config.summarizationProvider.length === 0
     ? undefined
@@ -153,14 +165,35 @@ export async function summarizeWithLlm(
       'no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields',
     )
   }
+  return { provider: target.provider, model: target.model }
+}
+
+/**
+ * Run the default cache-reusing `ctx.llm.stream()` summarization call: replay
+ * the conversation prefix, then append the compaction instruction as the final
+ * user message so the provider's warm prefix cache is reused.
+ * @param ctx - context providing the LLM service.
+ * @param config - resolved backend configuration.
+ * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
+ * @param agent - supplies routed-model history, fallback model, and session id.
+ * @param signal - optional cancellation forwarded to the adapter.
+ * @param maxTokens - operation-specific output cap; the policy cap is the default.
+ * @returns safe text-only summary blocks and the exact call envelope and output.
+ */
+export async function summarizeWithLlm(
+  ctx: Context,
+  config: SummaryConfig,
+  input: SummarizationInput,
+  agent: Agent,
+  signal?: AbortSignal,
+  maxTokens: number = config.maxTokens,
+): Promise<SummaryResult> {
+  const target = resolveSummarizationTarget(config, agent)
 
   const assembler = new BlockAssembler()
   const range = input.kind === 'range'
   const messages: Message[] = range
-    ? [createUserMessage({
-      content: [{ type: 'text', text: rangeInstruction(input) }],
-      source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
-    })]
+    ? [rangeSummarizationMessage(input)]
     : [
       ...input.messages,
       createUserMessage({
@@ -174,7 +207,7 @@ export async function summarizeWithLlm(
     messages,
     ...range || input.system === undefined ? {} : { system: input.system },
     ...range || input.tools === undefined ? {} : { tools: [...input.tools] },
-    maxTokens: config.maxTokens,
+    maxTokens,
     sessionId: agent.session.id,
     purpose: 'compaction',
     ...signal === undefined ? {} : { signal },
@@ -194,16 +227,18 @@ export async function summarizeWithLlm(
     llmStreamCall: true,
     provider: options.provider,
     model: options.model,
-    maxTokens: config.maxTokens,
+    maxTokens,
     ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
   }
 }
 
 /** Position-local map/reduce directive that never invents global current-work state. */
 function rangeInstruction(input: RangeSummarizationInput): string {
-  const task = input.stage === 'map'
-    ? 'Summarize the selected context fragment below.'
-    : 'Merge the partial summaries below into one checkpoint.'
+  const task = input.stage === 'reduce'
+    ? 'Merge the partial summaries below into one checkpoint.'
+    : input.stage === 'direct'
+      ? 'Summarize the complete selected context below into one checkpoint.'
+      : 'Summarize the selected context fragment below.'
   return [
     'You are a context compaction engine for an AI coding assistant.',
     task,

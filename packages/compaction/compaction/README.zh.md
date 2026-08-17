@@ -23,7 +23,7 @@
 | `compactIfNeeded(agent, trigger, signal)` | 根据 `trigger: 'pressure' \| 'context-overflow'` 判断是否需要自动压缩。压力触发可应用后端的阈值与保留尾部策略；已确认溢出可强制进行有效的平衡缩减。返回 `CompactionResult`，无安全范围时则返回 `null`。后端摘要请求是直接的 `ctx.llm.stream()` 调用（不是 agent loop（智能体循环）步骤），因此每次调用都可在 `llm/stream` 处拦截。 |
 | `compactNow(agent, signal)` | 即使未达到自动压力，也显式压缩一段有效、平衡的较早范围。该操作会在让出控制权前同步预留空闲轮次接纳；没有有效范围时不写入任何内容；在摘要前记录独立的 `compaction/* { turn: null }` 尝试；释放预留前等待其持久性检查点。预期操作失败使用 `ManualCompactionError`；取消会原样重新抛出 abort 原因。 |
 | `compactRegion(start, end, agent, signal?)` | 强制将表层节点 `[start, end]`（包含两端 seq）从 `agent.session` 摘要为单个替换节点，其源由 `compactCheckpointSource(compactionId)` 创建。如果压缩已在进行、`start`／`end` 不是表层节点，或 `start` 在表层上位于 `end` 之后，则**抛出异常**。该范围是表层位置范围，不是数值 seq 区间：在之前的 replace 将新生成的高 seq 摘要节点放到已遮蔽范围的位置之后，表层顺序不再跟随 seq 顺序。 |
-| `prepareRegion(request, agent, signal, onProgress)` | 针对已记录的准确范围生成确定性 map/reduce 分片、持久调用事实和摘要，但不修改表层。评审开始前，调用方会持久记录每项 progress。 |
+| `prepareRegion(request, agent, signal, onProgress)` | 针对已记录的准确范围生成按容量推导的 direct 或 map/reduce 计划、确定性分片、持久调用尝试与完成事实及摘要，但不修改表层。评审开始前，调用方会持久记录每项 progress。 |
 | `commitPrepared(preparation, summary, source, admission, agent, signal)` | 重新校验准确成员关系、digest、token 价格、工具平衡与摘要缩减，然后在空闲 maintenance 中或调用方当前轮次内提交标准 bracket。 |
 
 `CompactionResult` 向调用方保留原始摘要与记录操作过程的事件 seq，同时保留已遮蔽范围与 token 计量；其结构由漂移检查保障，定义见 [压缩数据结构参考](../../../docs/subsystems/compaction.md#compactionresult)。
@@ -66,7 +66,7 @@
 
 ## 事件
 
-`compaction/*` 事件通过 declaration merging 扩展 `SessionEventMap`（可合并扩展）：它们是会话事件，不是 cordis `Events`，全部生命周期或 preparation 记录都仅存在于日志（不含 `surfaceOp`）。Preparation 记录包括请求、已完成调用、ready 摘要、评审编辑、失败与丢弃；`preparationId` 会关联之后的标准 bracket。各事件 payload 与语义见生成的[持久化日志事件目录](../../../docs/persistence-catalog.md)。
+`compaction/*` 事件通过 declaration merging 扩展 `SessionEventMap`（可合并扩展）：它们是会话事件，不是 cordis `Events`，全部生命周期或 preparation 记录都仅存在于日志（不含 `surfaceOp`）。Preparation 记录包括请求、容量计划、调用尝试、已完成调用、ready 摘要、评审编辑、失败与丢弃；`preparationId` 会关联之后的标准 bracket。各事件 payload 与语义见生成的[持久化日志事件目录](../../../docs/persistence-catalog.md)。
 
 ## 实现后端
 

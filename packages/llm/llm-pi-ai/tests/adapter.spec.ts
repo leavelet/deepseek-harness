@@ -409,6 +409,7 @@ describe('provider profile lifecycle', () => {
     expect(models.every(model => model.provider === 'openai')).toBe(true)
     const info = await ctx.llm.resolveModelInfo('openai', 'gpt-4.1')
     expect(typeof info.context?.contextWindow).toBe('number')
+    expect(typeof info.maxOutputTokens).toBe('number')
   })
 
   it('exposes pi-ai model thinking levels verbatim without inventing a provider default', async () => {

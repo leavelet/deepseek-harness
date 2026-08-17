@@ -32,7 +32,9 @@ const POLICY_CONFIG_KEYS = [
   'maxTokens',
   'compactionRetries',
   'maxOverflowRetries',
-  'preparationChunkTokens',
+  'preparationOutputRatio',
+  'preparationMinOutputTokens',
+  'preparationMaxOutputTokens',
   'preparationConcurrency',
 ] as const
 
@@ -78,17 +80,23 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   validateRatioRetention(thresholdRatio, retention, 'BasicCompactionConfig')
   const modelPolicies = resolveModelPolicies(config.modelPolicies)
   const maxTokens = config.maxTokens ?? 8192
-  const preparationChunkTokens = config.preparationChunkTokens ?? 48_000
-  validatePreparationBudget(maxTokens, preparationChunkTokens, 'BasicCompactionConfig')
+  const preparationOutputRatio = config.preparationOutputRatio ?? 0.25
+  const preparationMinOutputTokens = config.preparationMinOutputTokens ?? 16_000
+  const preparationMaxOutputTokens = config.preparationMaxOutputTokens ?? 128_000
+  validatePreparationOutputRange(
+    preparationMinOutputTokens,
+    preparationMaxOutputTokens,
+    'BasicCompactionConfig',
+  )
   for (const [index, policy] of modelPolicies.entries()) {
     validateRatioRetention(
       policy.thresholdRatio ?? thresholdRatio,
       resolveRetention(policy, retention),
       `BasicCompactionConfig: modelPolicies[${index}]`,
     )
-    validatePreparationBudget(
-      policy.maxTokens ?? maxTokens,
-      policy.preparationChunkTokens ?? preparationChunkTokens,
+    validatePreparationOutputRange(
+      policy.preparationMinOutputTokens ?? preparationMinOutputTokens,
+      policy.preparationMaxOutputTokens ?? preparationMaxOutputTokens,
       `BasicCompactionConfig: modelPolicies[${index}]`,
     )
   }
@@ -101,18 +109,21 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     maxTokens,
     compactionRetries: config.compactionRetries ?? 1,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
-    preparationChunkTokens,
+    preparationOutputRatio,
+    preparationMinOutputTokens,
+    preparationMaxOutputTokens,
     preparationConcurrency: config.preparationConcurrency ?? 2,
     modelPolicies,
     auto: config.auto ?? true,
   })
 }
 
-/** Ensure reducer inputs can combine more than one maximum-size output. */
-function validatePreparationBudget(maxTokens: number, chunkTokens: number, name: string): void {
-  if (chunkTokens <= maxTokens) {
+/** Ensure the default reviewed-range output interval is ordered. */
+function validatePreparationOutputRange(minimum: number, maximum: number, name: string): void {
+  if (minimum > maximum) {
     throw new Error(
-      `${name}: preparationChunkTokens (${chunkTokens}) must be greater than maxTokens (${maxTokens})`,
+      `${name}: preparationMinOutputTokens (${minimum}) must not exceed `
+      + `preparationMaxOutputTokens (${maximum})`,
     )
   }
 }
@@ -142,7 +153,9 @@ export function resolveTargetPolicy(
     maxTokens: override?.maxTokens ?? config.maxTokens,
     compactionRetries: override?.compactionRetries ?? config.compactionRetries,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
-    preparationChunkTokens: override?.preparationChunkTokens ?? config.preparationChunkTokens,
+    preparationOutputRatio: override?.preparationOutputRatio ?? config.preparationOutputRatio,
+    preparationMinOutputTokens: override?.preparationMinOutputTokens ?? config.preparationMinOutputTokens,
+    preparationMaxOutputTokens: override?.preparationMaxOutputTokens ?? config.preparationMaxOutputTokens,
     preparationConcurrency: override?.preparationConcurrency ?? config.preparationConcurrency,
   })
 }
@@ -186,7 +199,9 @@ export function resolveCompactSpec(
     maxTokens: policy.maxTokens,
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
-    preparationChunkTokens: policy.preparationChunkTokens,
+    preparationOutputRatio: policy.preparationOutputRatio,
+    preparationMinOutputTokens: policy.preparationMinOutputTokens,
+    preparationMaxOutputTokens: policy.preparationMaxOutputTokens,
     preparationConcurrency: policy.preparationConcurrency,
   })
 }
@@ -259,7 +274,9 @@ function validatePolicy(
   const maxTokens = config.maxTokens
   const compactionRetries = config.compactionRetries
   const maxOverflowRetries = config.maxOverflowRetries
-  const preparationChunkTokens = config.preparationChunkTokens
+  const preparationOutputRatio = config.preparationOutputRatio
+  const preparationMinOutputTokens = config.preparationMinOutputTokens
+  const preparationMaxOutputTokens = config.preparationMaxOutputTokens
   const preparationConcurrency = config.preparationConcurrency
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
@@ -274,8 +291,12 @@ function validatePolicy(
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
   }
-  if (preparationChunkTokens !== undefined) {
-    assertPositiveInteger(`${name}.preparationChunkTokens`, preparationChunkTokens)
+  if (preparationOutputRatio !== undefined) assertRatio(`${name}.preparationOutputRatio`, preparationOutputRatio)
+  if (preparationMinOutputTokens !== undefined) {
+    assertPositiveInteger(`${name}.preparationMinOutputTokens`, preparationMinOutputTokens)
+  }
+  if (preparationMaxOutputTokens !== undefined) {
+    assertPositiveInteger(`${name}.preparationMaxOutputTokens`, preparationMaxOutputTokens)
   }
   if (preparationConcurrency !== undefined) {
     assertPositiveInteger(`${name}.preparationConcurrency`, preparationConcurrency)

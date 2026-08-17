@@ -60,6 +60,8 @@ interface ContextPreparation {
   readonly preservationBrief?: string
   readonly summary: string
   readonly summarySource: 'generated' | 'human' | 'model'
+  readonly plan?: CompactionPreparationPlan
+  readonly attemptedCalls?: number
   readonly completedCalls: number
   readonly chunkCount: number
   readonly createdAt: number
@@ -68,7 +70,7 @@ interface ContextPreparation {
 }
 ```
 
-`preparing` and `ready` leave the current surface unchanged. `committing` begins with the standard compaction lock; `committed` correlates the resulting checkpoint. A failed provider preparation or bracket close remains a durable failed record.
+`preparing` and `ready` leave the current surface unchanged. The optional plan reports the exact summarization route, direct or map/reduce strategy, context and input budgets, and output cap; `attemptedCalls` is absent only for older records that predate durable attempts. `committing` begins with the standard compaction lock; `committed` correlates the resulting checkpoint. A failed provider preparation or bracket close remains a durable failed record.
 
 ## Same-Session rewrite
 
@@ -267,5 +269,5 @@ commitPreparationInTurn( agent: Agent, request: ContextPreparationRef, signal: A
 
 Types: [Agent](core.md) · [CompactionResult](compaction.md)
 
-Source: [`packages/session/session-context/src/index.ts:102`](../../packages/session/session-context/src/index.ts)
+Source: [`packages/session/session-context/src/index.ts:107`](../../packages/session/session-context/src/index.ts)
 <!-- END GENERATED cordis-surface -->

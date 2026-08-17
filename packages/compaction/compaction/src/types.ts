@@ -25,10 +25,26 @@ export interface CompactionPreparationRequest {
   preservationBrief?: string
 }
 
-/** One deterministic map input or reducer input in a range preparation. */
+/** Summarizer stage for one reviewed range preparation request. */
+export type CompactionPreparationStage = 'direct' | 'map' | 'reduce'
+
+/** Capacity-derived plan recorded before a range preparation makes provider calls. */
+export interface CompactionPreparationPlan {
+  strategy: 'direct' | 'map-reduce'
+  provider: string
+  model: string
+  contextWindow: number
+  modelMaxOutputTokens?: number
+  desiredOutputTokens: number
+  outputTokenCap: number
+  directInputTokens: number
+  inputTokenBudget: number
+}
+
+/** One deterministic direct, map, or reducer input in a range preparation. */
 export interface CompactionPreparationChunk {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   startSeq: number
   endSeq: number
   part: number
@@ -37,10 +53,21 @@ export interface CompactionPreparationChunk {
   inputDigest: string
 }
 
+/** One provider call recorded before its stream starts. */
+export interface CompactionPreparationAttempt {
+  index: number
+  stage: CompactionPreparationStage
+  chunkIndexes: number[]
+  inputTokens: number
+  provider: string
+  model: string
+  maxTokens: number
+}
+
 /** One completed summarizer call, recorded independently of its completion order. */
 export type CompactionPreparationCall = {
   index: number
-  stage: 'map' | 'reduce'
+  stage: CompactionPreparationStage
   chunkIndexes: number[]
   summary: ContentBlock[]
   provider: string
@@ -60,11 +87,21 @@ export interface CompactionPreparation {
   summary: ContentBlock[]
 }
 
-/** Progress emitted after one preparation call settles successfully. */
-export interface CompactionPreparationProgress {
-  kind: 'call'
-  call: CompactionPreparationCall
-}
+/** Durable progress emitted before and during range preparation calls. */
+export type CompactionPreparationProgress =
+  | {
+    kind: 'planned'
+    plan: CompactionPreparationPlan
+    chunks: CompactionPreparationChunk[]
+  }
+  | {
+    kind: 'attempt'
+    attempt: CompactionPreparationAttempt
+  }
+  | {
+    kind: 'call'
+    call: CompactionPreparationCall
+  }
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -154,7 +191,18 @@ declare module '@deepseek-ai/dsh-session/types' {
     }
     /** Durable range selection recorded before any preparation provider call. */
     'compaction/preparation/requested': CompactionPreparationRequest
-    /** One completed map or reduction call in a durable preparation. */
+    /** Capacity-derived strategy and initial deterministic chunks. */
+    'compaction/preparation/planned': {
+      preparationId: CompactionPreparationId
+      plan: CompactionPreparationPlan
+      chunks: CompactionPreparationChunk[]
+    }
+    /** One provider call recorded before its stream starts. */
+    'compaction/preparation/attempted': {
+      preparationId: CompactionPreparationId
+      attempt: CompactionPreparationAttempt
+    }
+    /** One completed direct, map, or reduction call in a durable preparation. */
     'compaction/preparation/call': {
       preparationId: CompactionPreparationId
       call: CompactionPreparationCall
@@ -175,6 +223,8 @@ declare module '@deepseek-ai/dsh-session/types' {
     'compaction/preparation/failed': {
       preparationId: CompactionPreparationId
       error: string
+      /** Exact attempted-call count when the producer records this newer diagnostic. */
+      attemptedCalls?: number
     }
     /** Review discarded a ready or failed preparation without changing the surface. */
     'compaction/preparation/discarded': {

@@ -494,14 +494,18 @@ export interface CompactionPolicyConfig {
   summarizationProvider?: string
   /** Summary model; set together with `summarizationProvider`, or inherit the conversation target. */
   summarizationModel?: string
-  /** Provider generation cap for summarization. Defaults to `8192`. */
+  /** Automatic and `/compact` summarization output cap. Defaults to `8192`. */
   maxTokens?: number
   /** Extra attempts after the first compaction when pressure remains above threshold. Defaults to `1`. */
   compactionRetries?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
-  /** Maximum estimated input tokens in one range-preparation map/reduce call. Defaults to `48000`. */
-  preparationChunkTokens?: number
+  /** Selected-input fraction used for a reviewed range's output budget. Defaults to `0.25`. */
+  preparationOutputRatio?: number
+  /** Minimum reviewed-range output budget before model and context caps. Defaults to `16000`. */
+  preparationMinOutputTokens?: number
+  /** Maximum reviewed-range output budget before model and context caps. Defaults to `128000`. */
+  preparationMaxOutputTokens?: number
   /** Maximum concurrent range-preparation provider calls. Defaults to `2`. */
   preparationConcurrency?: number
 }
@@ -515,7 +519,7 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
 }
 ```
 
-来源：[`packages/compaction/compaction-basic/src/types.ts:42`](../packages/compaction/compaction-basic/src/types.ts)
+来源：[`packages/compaction/compaction-basic/src/types.ts:46`](../packages/compaction/compaction-basic/src/types.ts)
 
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
 
@@ -1578,7 +1582,7 @@ export interface SessionContextConfig {
 }
 ```
 
-来源：[`packages/session/session-context/src/types.ts:13`](../packages/session/session-context/src/types.ts)
+来源：[`packages/session/session-context/src/types.ts:18`](../packages/session/session-context/src/types.ts)
 
 <a id="deepseek-aidsh-session-persistence-jsonl"></a>
 

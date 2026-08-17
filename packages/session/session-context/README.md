@@ -26,7 +26,7 @@ The [Session context-management decision](../../../.agents/notes/implemented/fea
 - `inspect(agent, request, signal)` captures one stable surface cut and returns a tail-first page of tool-balanced units, token totals, route metadata, generation state, and recent durable preparations. `beforeIndex` is an exclusive unit position; `maxUnits` is capped by configuration.
 - `readUnit(agent, unitId, signal)` returns complete messages for one current unit. It rejects a stale, shadowed, malformed, or open tool-exchange identity.
 - `rewrite(agent, request, signal)` performs an idle same-Session replacement. `edit-and-continue` shadows the selected unit through the current tail; `patch` shadows only that unit. The request must name the loaded tail, and only user-authored or prior context-rewrite messages are editable. The Host retains image blocks and replaces prose.
-- `prepare(agent, request, signal)` durably records one selected balanced range and every map/reduce summarizer call without changing the surface. Only one preparing, ready, or committing preparation may be active.
+- `prepare(agent, request, signal)` durably records one selected balanced range, the exact model-capacity plan, every call attempt, and every completed direct or map/reduce call without changing the surface. Failed review projections distinguish attempted from completed calls. Only one preparing, ready, or committing preparation may be active.
 - `editPreparation()`, `discardPreparation()`, and `commitPreparation()` update, discard, or commit the durable review state. Commit revalidates membership, digest, price, tool balance, and summary shrink under short idle maintenance, then flushes the standard compaction bracket.
 - `commitPreparationInTurn()` performs the same revalidated commit inside a model tool's already-open turn.
 - `historyRead()` recursively renders exact messages shadowed by one checkpoint under a complete response-byte bound. The opaque cursor is valid only for the same checkpoint, recursion mode, and read operation.
@@ -78,7 +78,7 @@ Preparation changes nothing. Commit replaces the reviewed range with the standar
 
 #### Token effect
 
-Preparation makes auxiliary provider calls. A successful commit requires the framed checkpoint to estimate smaller than the selected range and reduces future conversation-history input by that difference.
+Preparation uses one direct auxiliary call when the complete selected request and dynamic output cap fit the summarization model; only an oversized request uses map/reduce. A successful commit requires the framed checkpoint to estimate smaller than the selected range and reduces future conversation-history input by that difference.
 
 #### KV Cache effect
 

@@ -26,7 +26,7 @@
 - `inspect(agent, request, signal)` 捕获一份稳定表层 cut，返回从尾部开始的一页工具平衡单元、token 总量、路由元数据、代际状态和最近的持久 preparation。`beforeIndex` 是排他单元位置；`maxUnits` 受配置上限约束。
 - `readUnit(agent, unitId, signal)` 返回一个当前单元的完整消息。它会拒绝陈旧、已遮蔽、格式错误或工具交换尚未闭合的身份。
 - `rewrite(agent, request, signal)` 执行空闲状态下的同 Session 替换。`edit-and-continue` 遮蔽选中单元到当前尾部，`patch` 只遮蔽该单元。请求必须指向已加载尾部，并且只有用户编写或先前 context-rewrite 消息可编辑。宿主保留图片块并替换文字。
-- `prepare(agent, request, signal)` 持久记录一项选中的平衡范围及每次 map/reduce 摘要调用，但不修改表层。同一时间只能有一项 preparing、ready 或 committing preparation。
+- `prepare(agent, request, signal)` 持久记录一项选中的平衡范围、准确模型容量计划、每次调用尝试，以及每次完成的 direct 或 map/reduce 调用，但不修改表层。失败的评审投影会区分尝试次数与完成次数。同一时间只能有一项 preparing、ready 或 committing preparation。
 - `editPreparation()`、`discardPreparation()` 与 `commitPreparation()` 修改、丢弃或提交持久评审状态。Commit 会在短暂空闲 maintenance 中重新校验成员关系、digest、价格、工具平衡与摘要缩减，再 flush 标准压缩 bracket。
 - `commitPreparationInTurn()` 在模型工具已经打开的轮次中执行同样的重新校验提交。
 - `historyRead()` 在完整响应字节上限内递归渲染一个检查点遮蔽的准确消息。不透明游标只对同一检查点、递归模式和读取操作有效。
@@ -78,7 +78,7 @@ Preparation 不改变任何输入。Commit 用标准带框架压缩检查点替�
 
 #### Token 影响
 
-Preparation 会发出辅助提供方调用。成功 commit 要求带框架检查点的估算量小于所选范围，并按差值降低之后的对话历史输入。
+当完整所选请求与动态输出上限能够放入摘要模型时，Preparation 只发出一次直接辅助调用；只有超窗请求才使用 map/reduce。成功 commit 要求带框架检查点的估算量小于所选范围，并按差值降低之后的对话历史输入。
 
 #### KV Cache 影响
 

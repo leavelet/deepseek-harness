@@ -1,4 +1,4 @@
-/** Position-local map/reduce preparation over one stable current-surface range. */
+/** Model-capacity planning and position-local preparation over one stable current-surface range. */
 
 import { createHash } from 'node:crypto'
 import {
@@ -7,28 +7,53 @@ import {
 } from '@deepseek-ai/dsh-compaction'
 import type {
   CompactionPreparation,
+  CompactionPreparationAttempt,
   CompactionPreparationCall,
   CompactionPreparationChunk,
+  CompactionPreparationPlan,
   CompactionPreparationProgress,
   CompactionPreparationRequest,
+  CompactionPreparationStage,
 } from '@deepseek-ai/dsh-compaction'
 import { deriveEventMessage } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
-import type { SummarizationInput, SummaryResult } from './summarizer.ts'
+import { rangeSummarizationMessage } from './summarizer.ts'
+import type { RangeSummarizationInput, SummarizationInput, SummaryResult } from './summarizer.ts'
 
 interface PreparationDependencies {
   readonly meter: TokenMeter
-  readonly chunkTokens: number
+  readonly target: {
+    readonly provider: string
+    readonly model: string
+    readonly contextWindow: number
+    readonly maxOutputTokens?: number
+  }
+  readonly outputRatio: number
+  readonly minOutputTokens: number
+  readonly maxOutputTokens: number
   readonly concurrency: number
-  summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>
+  summarize(
+    input: SummarizationInput,
+    maxTokens: number,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<SummaryResult>
+}
+
+interface CanonicalUnit {
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly tokens: number
+  readonly document: string
 }
 
 interface DocumentChunk {
   readonly descriptor: CompactionPreparationChunk
   readonly document: string
+  readonly sourceChunkIndexes: readonly number[]
 }
 
 interface ReductionValue {
@@ -36,15 +61,20 @@ interface ReductionValue {
   readonly chunkIndexes: number[]
 }
 
+interface ReductionDocument {
+  readonly body: string
+  readonly source: readonly number[]
+}
+
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
 /**
  * Produce a reviewable summary without mutating the Session surface.
- * @param dependencies - meter, bounded call policy, and provider hook.
+ * @param dependencies - meter, resolved model capacity, output policy, concurrency, and provider hook.
  * @param request - durable selected-span facts recorded by the caller.
  * @param agent - Agent whose scoped summarizer runs the calls.
  * @param signal - cancellation forwarded to every call.
- * @param onProgress - durable recorder for completed calls.
+ * @param onProgress - durable recorder for the plan, attempts, and completed calls.
  * @returns deterministic chunks, call facts, and one final summary.
  */
 export async function prepareSurfaceRegion(
@@ -55,75 +85,233 @@ export async function prepareSurfaceRegion(
   onProgress: (progress: CompactionPreparationProgress) => Promise<void>,
 ): Promise<CompactionPreparation> {
   signal.throwIfAborted()
-  const chunks = mapChunks(dependencies, request, agent)
-  const calls: CompactionPreparationCall[] = []
-  let nextCallIndex = chunks.length
-  const mapCalls = await mapConcurrent(chunks, dependencies.concurrency, async (chunk) => {
-    signal.throwIfAborted()
-    const result = await dependencies.summarize({
-      kind: 'range',
-      stage: 'map',
-      document: chunk.document,
-      ...request.preservationBrief === undefined ? {} : { preservationBrief: request.preservationBrief },
-    }, agent, signal)
-    return callFrom(result, chunk.descriptor.index, 'map', [chunk.descriptor.index])
+  const units = captureUnits(dependencies, request, agent)
+  const directDocument = units.map(unit => unit.document).join('\n\n')
+  const desiredOutputTokens = Math.min(
+    dependencies.maxOutputTokens,
+    Math.max(
+      dependencies.minOutputTokens,
+      Math.ceil(request.shadowedTokenCount * dependencies.outputRatio),
+    ),
+  )
+  const modelOutputCap = dependencies.target.maxOutputTokens === undefined
+    ? desiredOutputTokens
+    : Math.min(desiredOutputTokens, dependencies.target.maxOutputTokens)
+  const directInputTokens = estimateRangeInput(dependencies.meter, {
+    kind: 'range',
+    stage: 'direct',
+    document: directDocument,
+    ...request.preservationBrief === undefined ? {} : { preservationBrief: request.preservationBrief },
   })
-  for (const call of mapCalls.sort((left, right) => left.index - right.index)) {
-    calls.push(call)
-    await onProgress({ kind: 'call', call })
+  const directInputBudget = dependencies.target.contextWindow - modelOutputCap
+  const emit = serialProgress(onProgress)
+  if (directInputTokens <= directInputBudget) {
+    const chunk = documentChunk(
+      0,
+      'direct',
+      request.start,
+      request.end,
+      1,
+      1,
+      directInputTokens,
+      directDocument,
+      [0],
+    )
+    const plan = preparationPlan(
+      dependencies,
+      'direct',
+      desiredOutputTokens,
+      modelOutputCap,
+      directInputTokens,
+    )
+    await emit({ kind: 'planned', plan, chunks: [chunk.descriptor] })
+    const call = await executeChunk(
+      dependencies,
+      chunk,
+      modelOutputCap,
+      request.preservationBrief,
+      agent,
+      signal,
+      emit,
+    )
+    return preparationResult(request, [chunk.descriptor], [call], call.summary)
   }
 
+  // One map/reduce output occupies at most one quarter of the context. The
+  // remaining three quarters can contain two maximum-size partial summaries,
+  // their framing, and the next output, so every successful round can reduce.
+  const outputTokenCap = Math.min(modelOutputCap, Math.floor(dependencies.target.contextWindow / 4))
+  if (outputTokenCap < 1) {
+    throw new Error(
+      `range compaction model ${dependencies.target.provider}/${dependencies.target.model} `
+      + `context window ${dependencies.target.contextWindow} cannot admit a summarization output`,
+    )
+  }
+  const inputTokenBudget = dependencies.target.contextWindow - outputTokenCap
+  const mapChunks = chunkUnits(
+    dependencies.meter,
+    units,
+    inputTokenBudget,
+    request.preservationBrief,
+  )
+  const plan = preparationPlan(
+    dependencies,
+    'map-reduce',
+    desiredOutputTokens,
+    outputTokenCap,
+    directInputTokens,
+  )
+  await emit({
+    kind: 'planned',
+    plan,
+    chunks: mapChunks.map(chunk => structuredClone(chunk.descriptor)),
+  })
+
+  const calls: CompactionPreparationCall[] = []
+  const mapCalls = await mapConcurrent(mapChunks, dependencies.concurrency, async (chunk) => {
+    const call = await executeChunk(
+      dependencies,
+      chunk,
+      outputTokenCap,
+      request.preservationBrief,
+      agent,
+      signal,
+      emit,
+    )
+    calls.push(call)
+    return call
+  })
   let values: ReductionValue[] = mapCalls.map(call => ({
     summary: call.summary,
     chunkIndexes: [...call.chunkIndexes],
   }))
-  const allChunks = [...chunks.map(chunk => chunk.descriptor)]
+  const allChunks = [...mapChunks.map(chunk => chunk.descriptor)]
   let reductionRound = 0
   while (values.length > 1) {
     signal.throwIfAborted()
     reductionRound += 1
-    if (reductionRound > 16) throw new Error('range compaction exceeded the reduction-round limit')
+    if (reductionRound > 32) throw new Error('range compaction exceeded the reduction-round limit')
     const reductionChunks = reduceChunks(
+      dependencies.meter,
       values,
-      dependencies.chunkTokens,
+      inputTokenBudget,
       request,
       allChunks.length,
     )
-    allChunks.push(...reductionChunks.map(chunk => chunk.descriptor))
-    const callBase = nextCallIndex
-    const reducedCalls = await mapConcurrent(reductionChunks, dependencies.concurrency, async (chunk, position) => {
-      signal.throwIfAborted()
-      const result = await dependencies.summarize({
-        kind: 'range',
-        stage: 'reduce',
-        document: chunk.document,
-        ...request.preservationBrief === undefined ? {} : { preservationBrief: request.preservationBrief },
-      }, agent, signal)
-      return callFrom(result, callBase + position, 'reduce', chunkSources(chunk.document))
-    })
-    nextCallIndex += reductionChunks.length
-    for (const call of reducedCalls.sort((left, right) => left.index - right.index)) {
-      calls.push(call)
-      await onProgress({ kind: 'call', call })
+    if (reductionChunks.length >= values.length) {
+      throw new Error(
+        `range compaction cannot reduce ${values.length} partial summaries within the `
+        + `${inputTokenBudget}-token model input budget`,
+      )
     }
-    values = reducedCalls.map(call => ({ summary: call.summary, chunkIndexes: [...call.chunkIndexes] }))
+    allChunks.push(...reductionChunks.map(chunk => chunk.descriptor))
+    const reducedCalls = await mapConcurrent(reductionChunks, dependencies.concurrency, async (chunk) => {
+      const call = await executeChunk(
+        dependencies,
+        chunk,
+        outputTokenCap,
+        request.preservationBrief,
+        agent,
+        signal,
+        emit,
+      )
+      calls.push(call)
+      return call
+    })
+    values = reducedCalls.map(call => ({
+      summary: call.summary,
+      chunkIndexes: [...call.chunkIndexes],
+    }))
   }
   const final = values[0]
   if (final === undefined) throw new Error('range compaction produced no summary calls')
+  return preparationResult(
+    request,
+    allChunks,
+    calls.sort((left, right) => left.index - right.index),
+    final.summary,
+  )
+}
+
+/** Build the immutable provider-capacity plan exposed to durable review. */
+function preparationPlan(
+  dependencies: PreparationDependencies,
+  strategy: CompactionPreparationPlan['strategy'],
+  desiredOutputTokens: number,
+  outputTokenCap: number,
+  directInputTokens: number,
+): CompactionPreparationPlan {
   return {
-    request: structuredClone(request),
-    chunks: allChunks.map(chunk => structuredClone(chunk)),
-    calls: calls.map(call => structuredClone(call)),
-    summary: structuredClone(final.summary),
+    strategy,
+    provider: dependencies.target.provider,
+    model: dependencies.target.model,
+    contextWindow: dependencies.target.contextWindow,
+    ...dependencies.target.maxOutputTokens === undefined
+      ? {}
+      : { modelMaxOutputTokens: dependencies.target.maxOutputTokens },
+    desiredOutputTokens,
+    outputTokenCap,
+    directInputTokens,
+    inputTokenBudget: dependencies.target.contextWindow - outputTokenCap,
   }
 }
 
-/** Capture, validate, balance, and chunk the selected stable surface. */
-function mapChunks(
+/** Run one planned call after its exact envelope is durably recorded. */
+async function executeChunk(
+  dependencies: PreparationDependencies,
+  chunk: DocumentChunk,
+  maxTokens: number,
+  preservationBrief: string | undefined,
+  agent: Agent,
+  signal: AbortSignal,
+  emit: (progress: CompactionPreparationProgress) => Promise<void>,
+): Promise<CompactionPreparationCall> {
+  signal.throwIfAborted()
+  const attempt: CompactionPreparationAttempt = {
+    index: chunk.descriptor.index,
+    stage: chunk.descriptor.stage,
+    chunkIndexes: [...chunk.sourceChunkIndexes],
+    inputTokens: chunk.descriptor.estimatedTokens,
+    provider: dependencies.target.provider,
+    model: dependencies.target.model,
+    maxTokens,
+  }
+  await emit({ kind: 'attempt', attempt })
+  const result = await dependencies.summarize({
+    kind: 'range',
+    stage: chunk.descriptor.stage,
+    document: chunk.document,
+    ...preservationBrief === undefined ? {} : { preservationBrief },
+  }, maxTokens, agent, signal)
+  if (result.provider !== attempt.provider || result.model !== attempt.model) {
+    throw new Error(
+      `range compaction planned ${attempt.provider}/${attempt.model}, but the summarizer reported `
+      + `${result.provider}/${result.model}`,
+    )
+  }
+  const call = callFrom(result, attempt)
+  await emit({ kind: 'call', call })
+  return call
+}
+
+/** Serialize durable progress writes while provider calls remain concurrent. */
+function serialProgress(
+  onProgress: (progress: CompactionPreparationProgress) => Promise<void>,
+): (progress: CompactionPreparationProgress) => Promise<void> {
+  let tail = Promise.resolve()
+  return (progress) => {
+    const next = tail.then(() => onProgress(progress))
+    tail = next
+    return next
+  }
+}
+
+/** Capture, validate, balance, price, and render the selected stable surface. */
+function captureUnits(
   dependencies: PreparationDependencies,
   request: CompactionPreparationRequest,
   agent: Agent,
-): DocumentChunk[] {
+): CanonicalUnit[] {
   const session = agent.session
   const surface = session.readSurface()
   const nodes = surface.nodes
@@ -136,9 +324,7 @@ function mapChunks(
     || selected.some((seq, index) => seq !== request.shadowedSeqs[index])) {
     throw new Error('range preparation membership changed before summarization')
   }
-  const selectedStart = selected[0]
-  const selectedEnd = selected.at(-1)
-  if (selectedStart === undefined || selectedEnd === undefined) throw new Error('range preparation target is empty')
+  if (selected.length === 0) throw new Error('range preparation target is empty')
   const balances = toolPairingCutBalances(session)
   if (balances.length !== nodes.length + 1) {
     throw new Error('range preparation tool balance does not match the captured surface')
@@ -160,7 +346,7 @@ function mapChunks(
   }
 
   const log = surface.log
-  const units: Array<{ startSeq: number; endSeq: number; tokens: number; document: string }> = []
+  const units: CanonicalUnit[] = []
   let unitStart = 0
   for (let index = 0; index < selected.length; index += 1) {
     const seq = selected[index]
@@ -185,87 +371,138 @@ function mapChunks(
     })
     unitStart = index + 1
   }
-  return chunkUnits(units, dependencies.chunkTokens)
+  return units
 }
 
-/** Group balanced units and split one oversized canonical unit document by text part. */
+/** Group balanced units under the resolved model input budget. */
 function chunkUnits(
-  units: readonly { startSeq: number; endSeq: number; tokens: number; document: string }[],
-  limit: number,
+  meter: TokenMeter,
+  units: readonly CanonicalUnit[],
+  inputTokenBudget: number,
+  preservationBrief?: string,
 ): DocumentChunk[] {
+  assertRangeInputCanFit(meter, inputTokenBudget, 'map', preservationBrief)
   const chunks: DocumentChunk[] = []
-  let pending: typeof units[number][] = []
+  let pending: CanonicalUnit[] = []
   let pendingTokens = 0
   const flush = (): void => {
     if (pending.length === 0) return
-    const first = pending[0]
-    const last = pending.at(-1)
-    if (first === undefined || last === undefined) throw new Error('range preparation lost a pending chunk boundary')
-    const document = pending.map(unit => unit.document).join('\n\n')
+    appendMapGroup(meter, chunks, pending, inputTokenBudget, preservationBrief)
+    pending = []
+    pendingTokens = 0
+  }
+  for (const unit of units) {
+    if (pending.length > 0 && pendingTokens + unit.tokens > inputTokenBudget) flush()
+    pending.push(unit)
+    pendingTokens += unit.tokens
+  }
+  flush()
+  if (chunks.length === 0) throw new Error('range compaction produced no map chunks')
+  return chunks
+}
+
+/** Split an oversized group only at balanced unit boundaries. */
+function appendMapGroup(
+  meter: TokenMeter,
+  chunks: DocumentChunk[],
+  units: readonly CanonicalUnit[],
+  inputTokenBudget: number,
+  preservationBrief?: string,
+): void {
+  const first = units[0]
+  const last = units.at(-1)
+  if (first === undefined || last === undefined) throw new Error('range preparation lost a map chunk boundary')
+  const document = units.map(unit => unit.document).join('\n\n')
+  const inputTokens = estimateDocumentInput(meter, 'map', document, preservationBrief)
+  if (inputTokens <= inputTokenBudget) {
+    const index = chunks.length
     chunks.push(documentChunk(
-      chunks.length,
+      index,
       'map',
       first.startSeq,
       last.endSeq,
       1,
       1,
-      pendingTokens,
+      inputTokens,
       document,
+      [index],
     ))
-    pending = []
-    pendingTokens = 0
+    return
   }
-  for (const unit of units) {
-    if (unit.tokens <= limit) {
-      if (pending.length > 0 && pendingTokens + unit.tokens > limit) flush()
-      pending.push(unit)
-      pendingTokens += unit.tokens
-      continue
-    }
-    flush()
-    const chars = Math.max(1, limit * 4)
-    const documents = splitByGraphemes(unit.document, chars)
-    const parts = documents.length
-    for (const [part, document] of documents.entries()) {
-      chunks.push(documentChunk(
-        chunks.length,
-        'map',
-        unit.startSeq,
-        unit.endSeq,
-        part + 1,
-        parts,
-        Math.ceil(unit.tokens / parts),
-        document,
-      ))
-    }
+  if (units.length > 1) {
+    const middle = Math.ceil(units.length / 2)
+    appendMapGroup(meter, chunks, units.slice(0, middle), inputTokenBudget, preservationBrief)
+    appendMapGroup(meter, chunks, units.slice(middle), inputTokenBudget, preservationBrief)
+    return
+  }
+  const documents = splitDocumentToFit(meter, document, inputTokenBudget, 'map', preservationBrief)
+  for (const [part, value] of documents.entries()) {
+    const index = chunks.length
+    chunks.push(documentChunk(
+      index,
+      'map',
+      first.startSeq,
+      last.endSeq,
+      part + 1,
+      documents.length,
+      estimateDocumentInput(meter, 'map', value, preservationBrief),
+      value,
+      [index],
+    ))
+  }
+}
+
+/** Build reducer documents under the same resolved model input budget. */
+function reduceChunks(
+  meter: TokenMeter,
+  values: readonly ReductionValue[],
+  inputTokenBudget: number,
+  request: CompactionPreparationRequest,
+  firstIndex: number,
+): DocumentChunk[] {
+  assertRangeInputCanFit(meter, inputTokenBudget, 'reduce', request.preservationBrief)
+  const documents: ReductionDocument[] = values.map((value, index) => ({
+    body: `<partial-summary index="${index}" source-chunks="${value.chunkIndexes.join(',')}">\n${summaryText(value.summary)}\n</partial-summary>`,
+    source: value.chunkIndexes,
+  }))
+  const chunks: DocumentChunk[] = []
+  let pending: ReductionDocument[] = []
+  let pendingCharacters = 0
+  const flush = (): void => {
+    if (pending.length === 0) return
+    appendReductionGroup(
+      meter,
+      chunks,
+      pending,
+      inputTokenBudget,
+      request,
+      firstIndex,
+    )
+    pending = []
+    pendingCharacters = 0
+  }
+  for (const document of documents) {
+    if (pending.length > 0 && pendingCharacters + document.body.length > inputTokenBudget * 4) flush()
+    pending.push(document)
+    pendingCharacters += document.body.length
   }
   flush()
   return chunks
 }
 
-/** Build reducer documents under the same estimated input limit. */
-function reduceChunks(
-  values: readonly ReductionValue[],
-  limit: number,
+/** Split reducer groups until each exact request fits the model. */
+function appendReductionGroup(
+  meter: TokenMeter,
+  chunks: DocumentChunk[],
+  documents: readonly ReductionDocument[],
+  inputTokenBudget: number,
   request: CompactionPreparationRequest,
   firstIndex: number,
-): DocumentChunk[] {
-  const documents = values.map((value, index) => {
-    const body = summaryText(value.summary)
-    return {
-      body: `<partial-summary index="${index}" source-chunks="${value.chunkIndexes.join(',')}">\n${body}\n</partial-summary>`,
-      source: value.chunkIndexes,
-    }
-  })
-  const chunks: DocumentChunk[] = []
-  const maxChars = Math.max(1, limit * 4)
-  let pending: typeof documents = []
-  let length = 0
-  const flush = (): void => {
-    if (pending.length === 0) return
-    const document = pending.map(item => item.body).join('\n\n')
-    const source = [...new Set(pending.flatMap(item => item.source))].sort((a, b) => a - b)
-    const tagged = `${document}\n<source-chunks>${source.join(',')}</source-chunks>`
+): void {
+  const source = [...new Set(documents.flatMap(item => item.source))].sort((left, right) => left - right)
+  const document = `${documents.map(item => item.body).join('\n\n')}\n<source-chunks>${source.join(',')}</source-chunks>`
+  const inputTokens = estimateDocumentInput(meter, 'reduce', document, request.preservationBrief)
+  if (inputTokens <= inputTokenBudget) {
     chunks.push(documentChunk(
       firstIndex + chunks.length,
       'reduce',
@@ -273,19 +510,78 @@ function reduceChunks(
       request.end,
       1,
       1,
-      Math.ceil(tagged.length / 4),
-      tagged,
+      inputTokens,
+      document,
+      source,
     ))
-    pending = []
-    length = 0
+    return
   }
-  for (const document of documents) {
-    if (pending.length > 0 && length + document.body.length > maxChars) flush()
-    pending.push(document)
-    length += document.body.length
+  if (documents.length <= 1) {
+    throw new Error(
+      `range compaction partial summary requires ${inputTokens} estimated input tokens, `
+      + `exceeding the model budget ${inputTokenBudget}`,
+    )
   }
-  flush()
-  return chunks
+  const middle = Math.ceil(documents.length / 2)
+  appendReductionGroup(meter, chunks, documents.slice(0, middle), inputTokenBudget, request, firstIndex)
+  appendReductionGroup(meter, chunks, documents.slice(middle), inputTokenBudget, request, firstIndex)
+}
+
+/** Split one canonical unit document at grapheme boundaries until every request fits. */
+function splitDocumentToFit(
+  meter: TokenMeter,
+  document: string,
+  inputTokenBudget: number,
+  stage: Extract<CompactionPreparationStage, 'map' | 'reduce'>,
+  preservationBrief?: string,
+): string[] {
+  const inputTokens = estimateDocumentInput(meter, stage, document, preservationBrief)
+  if (inputTokens <= inputTokenBudget) return [document]
+  const maximumChars = Math.max(1, Math.floor(document.length * inputTokenBudget / inputTokens))
+  const parts = splitByGraphemeChars(document, maximumChars)
+  if (parts.length <= 1) {
+    throw new Error(
+      `range compaction canonical unit requires ${inputTokens} estimated input tokens, `
+      + `exceeding the model budget ${inputTokenBudget}`,
+    )
+  }
+  return parts.flatMap(part => splitDocumentToFit(meter, part, inputTokenBudget, stage, preservationBrief))
+}
+
+/** Reject a context window that cannot fit the fixed range instruction itself. */
+function assertRangeInputCanFit(
+  meter: TokenMeter,
+  inputTokenBudget: number,
+  stage: Extract<CompactionPreparationStage, 'map' | 'reduce'>,
+  preservationBrief?: string,
+): void {
+  const minimum = estimateDocumentInput(meter, stage, '', preservationBrief)
+  if (minimum > inputTokenBudget) {
+    throw new Error(
+      `range compaction ${stage} instruction requires ${minimum} estimated input tokens, `
+      + `exceeding the model budget ${inputTokenBudget}`,
+    )
+  }
+}
+
+/** Price the exact position-local request under the singleton token-meter heuristic. */
+function estimateRangeInput(meter: TokenMeter, input: RangeSummarizationInput): number {
+  return meter.estimateMessage(rangeSummarizationMessage(input))
+}
+
+/** Price a range document without needing the surrounding preparation dependencies. */
+function estimateDocumentInput(
+  meter: TokenMeter,
+  stage: CompactionPreparationStage,
+  document: string,
+  preservationBrief?: string,
+): number {
+  return estimateRangeInput(meter, {
+    kind: 'range',
+    stage,
+    document,
+    ...preservationBrief === undefined ? {} : { preservationBrief },
+  })
 }
 
 /** Canonical text representation of one tool-balanced current-surface unit. */
@@ -329,13 +625,14 @@ function summaryText(summary: readonly ContentBlock[]): string {
 /** Build one immutable chunk descriptor and retain its document privately. */
 function documentChunk(
   index: number,
-  stage: 'map' | 'reduce',
+  stage: CompactionPreparationStage,
   startSeq: number,
   endSeq: number,
   part: number,
   parts: number,
   estimatedTokens: number,
   document: string,
+  sourceChunkIndexes: readonly number[],
 ): DocumentChunk {
   return {
     descriptor: {
@@ -349,23 +646,22 @@ function documentChunk(
       inputDigest: createHash('sha256').update(document).digest('base64url'),
     },
     document,
+    sourceChunkIndexes: [...sourceChunkIndexes],
   }
 }
 
 /** Convert one provider result into the durable call vocabulary. */
 function callFrom(
   result: SummaryResult,
-  index: number,
-  stage: 'map' | 'reduce',
-  chunkIndexes: number[],
+  attempt: CompactionPreparationAttempt,
 ): CompactionPreparationCall {
   const provenance = result.llmStreamCall === true
     ? { rawOutput: structuredClone(result.rawOutput), llmStreamCall: true as const }
     : result.rawOutput === undefined ? {} : { rawOutput: structuredClone(result.rawOutput) }
   return {
-    index,
-    stage,
-    chunkIndexes: [...chunkIndexes],
+    index: attempt.index,
+    stage: attempt.stage,
+    chunkIndexes: [...attempt.chunkIndexes],
     summary: structuredClone(result.summary),
     provider: result.provider,
     model: result.model,
@@ -375,11 +671,19 @@ function callFrom(
   }
 }
 
-/** Read reducer source chunk ids from the private tag appended by {@link reduceChunks}. */
-function chunkSources(document: string): number[] {
-  const match = /<source-chunks>([\d,]*)<\/source-chunks>$/.exec(document)
-  if (match?.[1] === undefined || match[1] === '') return []
-  return match[1].split(',').map(Number)
+/** Build one detached preparation result. */
+function preparationResult(
+  request: CompactionPreparationRequest,
+  chunks: readonly CompactionPreparationChunk[],
+  calls: readonly CompactionPreparationCall[],
+  summary: readonly ContentBlock[],
+): CompactionPreparation {
+  return {
+    request: structuredClone(request),
+    chunks: chunks.map(chunk => structuredClone(chunk)),
+    calls: calls.map(call => structuredClone(call)),
+    summary: summary.map(block => structuredClone(block)),
+  }
 }
 
 /** Ordered result map with a fixed number of concurrently active workers. */
@@ -409,18 +713,18 @@ async function mapConcurrent<T, R>(
   return results
 }
 
-/** Split one document without cutting a user-perceived character. */
-function splitByGraphemes(value: string, maximum: number): string[] {
+/** Split one document by UTF-16 size without cutting a user-perceived character. */
+function splitByGraphemeChars(value: string, maximumChars: number): string[] {
   const parts: string[] = []
   let start = 0
-  let count = 0
+  let characters = 0
   for (const segment of GRAPHEME_SEGMENTER.segment(value)) {
-    count += 1
-    if (count < maximum) continue
-    const end = segment.index + segment.segment.length
-    parts.push(value.slice(start, end))
-    start = end
-    count = 0
+    if (characters > 0 && characters + segment.segment.length > maximumChars) {
+      parts.push(value.slice(start, segment.index))
+      start = segment.index
+      characters = 0
+    }
+    characters += segment.segment.length
   }
   if (start < value.length) parts.push(value.slice(start))
   return parts
