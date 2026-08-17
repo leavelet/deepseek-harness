@@ -38,6 +38,14 @@
   gap: 10px;
 }
 
+.headerActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .titleLine h1 {
   margin: 0;
   font-size: 18px;

@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-context/README.md
-README.md: d9f87e305bc01c9d3970d1af1ea484e73f7d76c5
-README.zh.md: dfdd4b2f0c8568756e97b6a91329113602816e1f
+README.md: afc52d4a6302277ad7d98ee02ed025bfd905d69e
+README.zh.md: 1b1baffb0e872a80455582419d34250636969552

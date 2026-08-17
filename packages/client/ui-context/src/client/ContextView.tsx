@@ -180,10 +180,12 @@ export function ContextView({
   const mode = useStore(state => state.mode)
   const patchConfirmed = useStore(state => state.patchConfirmed)
   const prepareOpen = useStore(state => state.prepareOpen)
+  const reviewOpen = useStore(state => state.reviewOpen)
   const preservationBrief = useStore(state => state.preservationBrief)
   const reviewPreparationId = useStore(state => state.reviewPreparationId)
   const summaryDraft = useStore(state => state.summaryDraft)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const preparationDialogOpenRef = useRef(prepareOpen || reviewOpen)
   const units = controller.context?.units ?? []
   const selection = useMemo(() => selectedRange(units, anchorId, focusId), [anchorId, focusId, units])
   const activePreparation = useMemo(() => [...(controller.context?.preparations ?? [])].reverse().find(preparation => (
@@ -192,8 +194,19 @@ export function ContextView({
       || preparation.status === 'failed'
       || preparation.status === 'committing'
   )), [controller.context?.preparations])
+  const trackedPreparation = useMemo(() => reviewPreparationId === null
+    ? undefined
+    : controller.context?.preparations.find(preparation => preparation.preparationId === reviewPreparationId), [
+    controller.context?.preparations,
+    reviewPreparationId,
+  ])
+  const displayedPreparation = activePreparation ?? (reviewOpen ? trackedPreparation : undefined)
 
   useEffect(() => activate(), [activate])
+
+  useEffect(() => {
+    preparationDialogOpenRef.current = prepareOpen || reviewOpen
+  }, [prepareOpen, reviewOpen])
 
   useEffect(() => {
     if (detailId === null || controller.details.has(detailId) || controller.detailLoading.has(detailId)) return
@@ -210,9 +223,14 @@ export function ContextView({
 
   useEffect(() => {
     if (activePreparation === undefined) return
-    if (reviewPreparationId !== activePreparation.preparationId
-      || (activePreparation.status === 'ready' && summaryDraft === '' && activePreparation.summary !== '')) {
-      actions.reviewPreparation(activePreparation.preparationId, activePreparation.summary)
+    if (reviewPreparationId !== activePreparation.preparationId) {
+      actions.reviewPreparation(
+        activePreparation.preparationId,
+        activePreparation.summary,
+        preparationDialogOpenRef.current,
+      )
+    } else if (activePreparation.status === 'ready' && summaryDraft === '' && activePreparation.summary !== '') {
+      actions.trackPreparation(activePreparation.preparationId, activePreparation.summary)
     }
   }, [actions, activePreparation, reviewPreparationId, summaryDraft])
 
@@ -245,7 +263,13 @@ export function ContextView({
       endUnitId: last.id,
       ...(preservationBrief.trim() === '' ? {} : { preservationBrief: preservationBrief.trim() }),
     })
-    if (result.ok) actions.reviewPreparation(result.value.preparationId, result.value.summary)
+    if (result.ok) {
+      actions.reviewPreparation(
+        result.value.preparationId,
+        result.value.summary,
+        preparationDialogOpenRef.current,
+      )
+    }
   }
 
   const savePreparation = async (): Promise<boolean> => {
@@ -264,14 +288,14 @@ export function ContextView({
     const result = await commitPreparation({ preparationId: activePreparation.preparationId })
     if (result.ok) {
       actions.clearSelection()
-      actions.closeReview()
+      actions.clearReview()
     }
   }
 
   const discardReview = async (): Promise<void> => {
     if (activePreparation === undefined) return
     const result = await discardPreparation({ preparationId: activePreparation.preparationId })
-    if (result.ok) actions.closeReview()
+    if (result.ok) actions.clearReview()
   }
 
   const regenerateReview = async (): Promise<void> => {
@@ -288,7 +312,13 @@ export function ContextView({
         ? {}
         : { preservationBrief: activePreparation.preservationBrief }),
     })
-    if (result.ok) actions.reviewPreparation(result.value.preparationId, result.value.summary)
+    if (result.ok) {
+      actions.reviewPreparation(
+        result.value.preparationId,
+        result.value.summary,
+        preparationDialogOpenRef.current,
+      )
+    }
   }
 
   const selectedUnit = selection?.count === 1 ? units[selection.start] : undefined
@@ -299,6 +329,13 @@ export function ContextView({
   const total = controller.context?.totalTokens ?? usedTokens
   const generation = controller.context?.replaceGeneration ?? 0
   const preparationBusy = controller.preparationOperation !== null
+  const regenerationFirst = activePreparation === undefined
+    ? undefined
+    : units.find(unit => unit.startSeq === activePreparation.startSeq)
+  const regenerationLast = activePreparation === undefined
+    ? undefined
+    : units.find(unit => unit.endSeq === activePreparation.endSeq)
+  const canRegenerate = regenerationFirst !== undefined && regenerationLast !== undefined
 
   return (
     <div className={css.root}>
@@ -315,7 +352,18 @@ export function ContextView({
                 : `${controller.context.route.provider} / ${controller.context.route.model} · ${t('summary.units', { count: controller.context.unitCount })}`}
             </p>
           </div>
-          <Button size="sm" variant="toolbar" onClick={() => { void refresh() }}>{t('status.refresh')}</Button>
+          <div className={css.headerActions}>
+            {activePreparation !== undefined && !reviewOpen && (
+              <Button size="sm" variant="outline" onClick={actions.openReview}>
+                {t(activePreparation.status === 'preparing'
+                  ? 'review.openPreparing'
+                  : activePreparation.status === 'failed'
+                    ? 'review.openFailed'
+                    : 'review.open')}
+              </Button>
+            )}
+            <Button size="sm" variant="toolbar" onClick={() => { void refresh() }}>{t('status.refresh')}</Button>
+          </div>
         </header>
 
         <div className={css.metrics}>
@@ -350,15 +398,19 @@ export function ContextView({
 
         <ContextPreparationPanel
           prepareOpen={prepareOpen}
+          reviewOpen={reviewOpen}
           brief={preservationBrief}
           selectedCount={selection?.count ?? 0}
           selectedTokens={selection?.tokens ?? 0}
-          preparation={activePreparation}
+          preparation={displayedPreparation}
           summaryDraft={summaryDraft}
           busy={preparationBusy}
+          canRegenerate={canRegenerate}
+          operationError={controller.error}
           t={t}
           onBrief={actions.setPreservationBrief}
           onClosePrepare={actions.closePreparation}
+          onCloseReview={actions.closeReview}
           onPrepare={() => { void startPreparation() }}
           onSummary={actions.setSummaryDraft}
           onSave={() => { void savePreparation() }}

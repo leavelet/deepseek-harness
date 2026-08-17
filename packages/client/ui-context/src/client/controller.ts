@@ -190,7 +190,7 @@ export class SessionContextController implements HostObservable<ContextControlle
   /**
    * @param remote - generated Session Context Remote namespace.
    * @param sessionId - Session addressed by every operation.
-   * @param session - resident client Session used only for low-frequency surface revision changes.
+   * @param session - resident client Session used for surface changes and active preparation progress.
    */
   constructor(
     private readonly remote: SessionContextRemote,
@@ -531,8 +531,9 @@ export class SessionContextController implements HostObservable<ContextControlle
 
   private onSessionChange(): void {
     const revision = this.session.getSnapshot().surfaceRevision
-    if (revision === this.observedSurfaceRevision) return
-    this.observedSurfaceRevision = revision
+    const surfaceChanged = revision !== this.observedSurfaceRevision
+    if (!surfaceChanged && this.view.preparationOperation === null) return
+    if (surfaceChanged) this.observedSurfaceRevision = revision
     if (this.activeReaders > 0) void this.refresh()
   }
 

@@ -1,56 +1,24 @@
-- banner:
-  - navigation "Session hierarchy":
-    - button "Context management verification" [disabled]
-  - button "Session log":
-    - text: Session log
-    - img
-  - tablist:
-    - tab "Chat"
-    - tab "Context" [selected]
-    - tab "Trajectory"
-- heading "Context" [level=1]
-- text: Original context
-- paragraph: 4 units
-- button "Refresh"
-- text: Conversation context
-- strong: ~608
-- text: System prompt
-- strong: ~0
-- text: Tool definitions
-- strong: ~0
-- text: Estimated total
-- strong: ~608
-- region "Review compaction summary":
+- dialog "Review compaction summary":
   - heading "Review compaction summary" [level=2]
-  - text: Model generated
-  - paragraph: Calls 1 · Chunks 1 · about 571 tokens
+  - button "Close compaction review dialog":
+    - img
+  - text: Model generated Direct
+  - paragraph: "Range #1–#4 · 2 units · about 571 tokens"
+  - paragraph: Attempts 1 · Completed 1 · Planned chunks 1
+  - term: Summary model
+  - definition: deepseek-official / deepseek-v4-flash
+  - term: Context window
+  - definition: 1.0m
+  - term: Model output limit
+  - definition: 256k
+  - term: Input budget
+  - definition: Full request about 827 / 984k available
+  - term: Output cap
+  - definition: 16k / default target 16k
+  - text: Editable summary
+  - textbox "Editable summary": "## Background Facts Still in Force - ARCHIVE_FACT_42 ## Open Threads Originating Here - Continue the current request."
+  - button "Continue later"
   - button "Discard"
   - button "Regenerate"
-  - textbox: "## Background Facts Still in Force - ARCHIVE_FACT_42 ## Open Threads Originating Here - Continue the current request."
   - button "Save changes" [disabled]
   - button "Commit compaction"
-- 'button "Select User #1"'
-- 'button "User #1 About 348 tokens Original request with ARCHIVE_FACT_42. background background background background background background background background background background background…"'
-- button "Edit this user prompt":
-  - img
-- button "View complete content": •••
-- 'button "Select Assistant #4"'
-- 'button "Assistant #4 About 223 tokens Original response. result result result result result result result result result result result result result result result result result result result result …"'
-- button "View complete content": •••
-- 'button "Select User #8"'
-- 'button "User #8 About 18 tokens Current request that will be corrected."'
-- button "Edit this user prompt":
-  - img
-- button "View complete content": •••
-- 'button "Select Assistant #10"'
-- 'button "Assistant #10 About 19 tokens Current answer derived from the old request."'
-- button "View complete content": •••
-- textbox "Message the agent"
-- button "Commands":
-  - img
-- 'button "Access mode, current: Workspace Write"': Workspace Write
-- button "Select model, current DeepSeek-V4-Flash":
-  - text: DeepSeek-V4-Flash
-  - img
-- button "Send message" [disabled]
-- text: 2 turns · 2 steps

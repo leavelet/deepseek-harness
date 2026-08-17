@@ -29,6 +29,7 @@ import { connectFreshWorkspace, newEnglishPage, saveFailureShot } from './suppor
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('./snapshots/context-management', import.meta.url))
 const INITIAL_EXPECTED = join(SNAPSHOT_DIR, 'initial.expected.md')
+const RESUME_EXPECTED = join(SNAPSHOT_DIR, 'resume.expected.md')
 const RECALL_EXPECTED = join(SNAPSHOT_DIR, 'recall.expected.md')
 const REWRITE_EXPECTED = join(SNAPSHOT_DIR, 'rewrite.expected.md')
 const REPLAY_FIXTURE = fileURLToPath(new URL('./snapshots/feedback-command/session.jsonl', import.meta.url))
@@ -103,27 +104,64 @@ async function prepareReview(handle: AgentHandle, scaffold: WebScaffold): Promis
     unitCount: 2,
     preservationBrief: 'Keep ARCHIVE_FACT_42 exactly.',
   })
+  session.append('compaction/preparation/planned', {
+    preparationId,
+    plan: {
+      strategy: 'direct',
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      contextWindow: 1_000_000,
+      modelMaxOutputTokens: 256_000,
+      desiredOutputTokens: 16_000,
+      outputTokenCap: 16_000,
+      directInputTokens: shadowedTokenCount + 256,
+      inputTokenBudget: 984_000,
+    },
+    chunks: [{
+      index: 0,
+      stage: 'direct',
+      startSeq: start,
+      endSeq: end,
+      part: 1,
+      parts: 1,
+      estimatedTokens: shadowedTokenCount + 256,
+      inputDigest: 'context-management-fixture',
+    }],
+  })
+  session.append('compaction/preparation/attempted', {
+    preparationId,
+    attempt: {
+      index: 0,
+      stage: 'direct',
+      chunkIndexes: [0],
+      inputTokens: shadowedTokenCount + 256,
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-flash',
+      maxTokens: 16_000,
+    },
+  })
   session.append('compaction/preparation/call', {
     preparationId,
     call: {
       index: 0,
-      stage: 'map',
+      stage: 'direct',
       chunkIndexes: [0],
       summary,
       provider: 'deepseek-official',
       model: 'deepseek-v4-flash',
+      maxTokens: 16_000,
     },
   })
   session.append('compaction/preparation/ready', {
     preparationId,
     chunks: [{
       index: 0,
-      stage: 'map',
+      stage: 'direct',
       startSeq: start,
       endSeq: end,
       part: 1,
       parts: 1,
-      estimatedTokens: shadowedTokenCount,
+      estimatedTokens: shadowedTokenCount + 256,
       inputDigest: 'context-management-fixture',
     }],
     summary,
@@ -161,7 +199,7 @@ describe('web e2e: Session Context management', () => {
     await registered.attachSession(SESSION_ID)
     await page.getByRole('treeitem', { name: new RegExp(TITLE, 'u') }).click()
     await page.getByRole('tab', { name: 'Context', exact: true }).click()
-    await page.getByRole('heading', { name: 'Review compaction summary' }).waitFor({ timeout: 15_000 })
+    await page.getByRole('button', { name: 'Continue compaction review' }).waitFor({ timeout: 15_000 })
   }, 120_000)
 
   afterAll(async () => {
@@ -174,7 +212,12 @@ describe('web e2e: Session Context management', () => {
 
   it('reviews, commits, recalls, and continues from one same-Session rewrite', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-context-management'))
-    const initial = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
+    const resume = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
+      .split(SESSION_ID).join('{{sessionId}}')
+    await compareOrRefreshGolden(RESUME_EXPECTED, resume, MODE)
+    await page.getByRole('button', { name: 'Continue compaction review' }).click()
+    await page.getByRole('dialog', { name: 'Review compaction summary' }).waitFor({ timeout: 15_000 })
+    const initial = (await captureStableAria(page, '[role="dialog"]', scaffold.workspaceCwd))
       .split(SESSION_ID).join('{{sessionId}}')
     await compareOrRefreshGolden(INITIAL_EXPECTED, initial, MODE)
 
@@ -215,6 +258,7 @@ describe('web e2e: Session Context management', () => {
     await assertFixtureInventory(SNAPSHOT_DIR, [
       'initial.expected.md',
       'recall.expected.md',
+      'resume.expected.md',
       'rewrite.expected.md',
     ])
   })

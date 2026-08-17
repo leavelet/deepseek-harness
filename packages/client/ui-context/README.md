@@ -22,9 +22,9 @@ Chat keeps every original row and adds a durable “Model context updated” mar
 
 ### Compact a selected range
 
-“Compact selection” opens a preservation-brief dialog. Preparation runs before any surface change and produces a durable review card showing provider-call count, chunk count, selected token estimate, summary origin, and editable Markdown.
+“Compact selection” opens one recoverable dialog that remains the home for admission, generation progress, failure, summary editing, regeneration, and commit. It shows the selected range, summarization model, direct or map/reduce strategy, context and input budgets, output cap, attempted and completed calls, chunks, summary origin, and editable Markdown.
 
-The user can save an edit, regenerate, discard, or commit. Commit is enabled only for a non-blank summary and succeeds only if the Host revalidates the selected range. A concurrent mutation leaves the preparation visible with an actionable error rather than applying it to different content.
+Closing the dialog preserves the durable preparation and local summary draft; a header action reopens it without moving the user to the start of a long Context list. The user can save an edit, regenerate, discard, or commit. Commit is enabled only for a non-blank summary and succeeds only if the Host revalidates the selected range. A concurrent mutation leaves the preparation visible with an actionable error rather than applying it to different content.
 
 ### Recall checkpoint originals
 
@@ -32,7 +32,7 @@ A checkpoint detail drawer shows the framed summary and offers recursive origina
 
 ## Architecture
 
-`SessionContextController` is the React-free object layer for Remote calls, cancellation, deduplication, stale-page repair, and immutable output. It subscribes to the resident client Session only while the Context view is mounted and refreshes only when `surfaceRevision` changes.
+`SessionContextController` is the React-free object layer for Remote calls, cancellation, deduplication, stale-page repair, and immutable output. It subscribes to the resident client Session only while the Context view is mounted. Ordinary reads refresh only when `surfaceRevision` changes; an active preparation operation also refreshes on log-only Session notifications so its durable plan and call progress appear before the provider call settles.
 
 The slot registration owns a per-session persisted viewing store for selection, detail, editor, preparation, and summary-draft state. Business components receive framework hooks, store actions, and narrowed callbacks through the standard four-share slot contract; they receive no Cordis context or Remote service object.
 

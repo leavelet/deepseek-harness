@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { SessionFace, SessionId } from '@deepseek-ai/dsh-client-runtime/client'
 import { conversationSnapshot } from '@deepseek-ai/dsh-client-test-runtime'
 import { ContextHistoryCursor, ContextUnitId } from '@deepseek-ai/dsh-session-context/brand'
-import type { ContextSnapshot } from '@deepseek-ai/dsh-session-context/types'
+import type { ContextPreparation, ContextSnapshot } from '@deepseek-ai/dsh-session-context/types'
 import { SessionContextController } from '../src/client/controller.ts'
 import type { SessionContextRemote } from '../src/client/controller.ts'
 
@@ -80,6 +80,7 @@ function remote(): SessionContextRemote {
         shadowedTokenCount: 8,
         summary: 'summary',
         summarySource: 'generated',
+        attemptedCalls: 1,
         completedCalls: 1,
         chunkCount: 1,
         createdAt: 1,
@@ -96,6 +97,7 @@ function remote(): SessionContextRemote {
         shadowedTokenCount: 8,
         summary: request.text,
         summarySource: request.source,
+        attemptedCalls: 1,
         completedCalls: 1,
         chunkCount: 1,
         createdAt: 1,
@@ -145,6 +147,43 @@ describe('SessionContextController', () => {
     face.pushSurface(3)
     await Promise.resolve()
     expect(api.inspect).toHaveBeenCalledTimes(2)
+  })
+
+  it('refreshes non-surface preparation progress while a preparation operation is active', async () => {
+    const face = sessionFace()
+    const api = remote()
+    let settle!: (result: { ok: true; value: ContextPreparation }) => void
+    vi.mocked(api.prepare).mockImplementation(() => new Promise((resolve) => { settle = resolve }))
+    const controller = new SessionContextController(api, SID, face.session)
+    const release = controller.activate()
+    await vi.waitFor(() => { expect(api.inspect).toHaveBeenCalledOnce() })
+
+    const pending = controller.prepare({
+      startUnitId: ContextUnitId('unit-1'),
+      endUnitId: ContextUnitId('unit-1'),
+    })
+    await vi.waitFor(() => { expect(controller.getSnapshot().preparationOperation).toBe('prepare') })
+    face.notifyOnly()
+    await vi.waitFor(() => { expect(api.inspect).toHaveBeenCalledTimes(2) })
+    settle({
+      ok: true,
+      value: {
+        preparationId: 'prep' as never,
+        status: 'ready',
+        startSeq: 1,
+        endSeq: 1,
+        unitCount: 1,
+        shadowedTokenCount: 8,
+        summary: 'summary',
+        summarySource: 'generated',
+        attemptedCalls: 1,
+        completedCalls: 1,
+        chunkCount: 1,
+        createdAt: 1,
+      },
+    })
+    await expect(pending).resolves.toMatchObject({ ok: true })
+    release()
   })
 
   it('caches unit reads and routes rewrite, preparation, commit, and recall through one view', async () => {

@@ -24,4 +24,26 @@ describe('createContextViewStore', () => {
     instance.actions.clearSelection()
     expect(instance.store.getSnapshot()).toMatchObject({ anchorId: null, focusId: null })
   })
+
+  it('closes durable review without dropping its identity or edited draft', () => {
+    const instance = createContextViewStore().create('review')
+
+    instance.actions.reviewPreparation('prep' as never, 'generated', true)
+    instance.actions.setSummaryDraft('edited')
+    instance.actions.closeReview()
+    expect(instance.store.getSnapshot()).toMatchObject({
+      reviewOpen: false,
+      reviewPreparationId: 'prep',
+      summaryDraft: 'edited',
+    })
+
+    instance.actions.openReview()
+    expect(instance.store.getSnapshot().reviewOpen).toBe(true)
+    instance.actions.clearReview()
+    expect(instance.store.getSnapshot()).toMatchObject({
+      reviewOpen: false,
+      reviewPreparationId: null,
+      summaryDraft: '',
+    })
+  })
 })

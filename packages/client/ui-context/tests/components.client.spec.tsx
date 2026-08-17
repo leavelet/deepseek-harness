@@ -141,8 +141,36 @@ describe('Session Context components', () => {
   it('renders preparation admission and a ready editable review', () => {
     const prepare = vi.fn()
     const commit = vi.fn()
-    render(<ContextPreparationPanel
+    const closeReview = vi.fn()
+    const view = render(<ContextPreparationPanel
       prepareOpen
+      reviewOpen={false}
+      brief="keep literals"
+      selectedCount={2}
+      selectedTokens={120}
+      preparation={undefined}
+      summaryDraft=""
+      busy={false}
+      canRegenerate
+      operationError={null}
+      t={t}
+      onBrief={vi.fn()}
+      onClosePrepare={vi.fn()}
+      onCloseReview={closeReview}
+      onPrepare={prepare}
+      onSummary={vi.fn()}
+      onSave={vi.fn()}
+      onCommit={commit}
+      onDiscard={vi.fn()}
+      onRegenerate={vi.fn()}
+    />)
+    expect(screen.getByText('已选 2 个单元，约 120 tokens')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '生成摘要' }))
+    expect(prepare).toHaveBeenCalledOnce()
+
+    view.rerender(<ContextPreparationPanel
+      prepareOpen={false}
+      reviewOpen
       brief="keep literals"
       selectedCount={2}
       selectedTokens={120}
@@ -155,15 +183,30 @@ describe('Session Context components', () => {
         shadowedTokenCount: 120,
         summary: 'generated summary',
         summarySource: 'generated',
+        plan: {
+          strategy: 'direct',
+          provider: 'mock',
+          model: 'model',
+          contextWindow: 1_000_000,
+          modelMaxOutputTokens: 256_000,
+          desiredOutputTokens: 16_000,
+          outputTokenCap: 16_000,
+          directInputTokens: 400,
+          inputTokenBudget: 984_000,
+        },
+        attemptedCalls: 2,
         completedCalls: 2,
         chunkCount: 2,
         createdAt: 1,
       }}
       summaryDraft="edited summary"
       busy={false}
+      canRegenerate
+      operationError={null}
       t={t}
       onBrief={vi.fn()}
       onClosePrepare={vi.fn()}
+      onCloseReview={closeReview}
       onPrepare={prepare}
       onSummary={vi.fn()}
       onSave={vi.fn()}
@@ -171,12 +214,67 @@ describe('Session Context components', () => {
       onDiscard={vi.fn()}
       onRegenerate={vi.fn()}
     />)
-    expect(screen.getByText('已选 2 个单元，约 120 tokens')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '生成摘要' }))
-    expect(prepare).toHaveBeenCalledOnce()
     expect(screen.getByDisplayValue('edited summary')).toBeTruthy()
+    expect(screen.getByText('直接压缩')).toBeTruthy()
+    expect(screen.getByText('完整请求约 400 / 可用 984k')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '提交压缩' }))
     expect(commit).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: '稍后继续' }))
+    expect(closeReview).toHaveBeenCalledOnce()
+  })
+
+  it('shows failed attempts and model budgets inside the recoverable review dialog', () => {
+    render(<ContextPreparationPanel
+      prepareOpen={false}
+      reviewOpen
+      brief=""
+      selectedCount={0}
+      selectedTokens={0}
+      preparation={{
+        preparationId: 'failed-prep' as never,
+        status: 'failed',
+        startSeq: 10,
+        endSeq: 20,
+        unitCount: 4,
+        shadowedTokenCount: 155_000,
+        summary: '',
+        summarySource: 'generated',
+        plan: {
+          strategy: 'direct',
+          provider: 'deepseek-official',
+          model: 'deepseek-v4-pro',
+          contextWindow: 1_000_000,
+          modelMaxOutputTokens: 256_000,
+          desiredOutputTokens: 38_750,
+          outputTokenCap: 38_750,
+          directInputTokens: 160_000,
+          inputTokenBudget: 961_250,
+        },
+        attemptedCalls: 1,
+        completedCalls: 0,
+        chunkCount: 1,
+        createdAt: 1,
+        error: 'summarization truncated at the token cap',
+      }}
+      summaryDraft=""
+      busy={false}
+      canRegenerate
+      operationError={null}
+      t={t}
+      onBrief={vi.fn()}
+      onClosePrepare={vi.fn()}
+      onCloseReview={vi.fn()}
+      onPrepare={vi.fn()}
+      onSummary={vi.fn()}
+      onSave={vi.fn()}
+      onCommit={vi.fn()}
+      onDiscard={vi.fn()}
+      onRegenerate={vi.fn()}
+    />)
+
+    expect(screen.getByText('尝试 1 次 · 完成 0 次 · 计划分片 1 个')).toBeTruthy()
+    expect(screen.getByText('deepseek-official / deepseek-v4-pro')).toBeTruthy()
+    expect(screen.getByText('summarization truncated at the token cap')).toBeTruthy()
   })
 
   it('renders complete unit blocks and checkpoint recall controls', () => {

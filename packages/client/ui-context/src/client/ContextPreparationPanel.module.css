@@ -4,11 +4,14 @@
 }
 
 .briefLabel,
-.briefLabel span {
+.briefLabel span,
+.summaryLabel,
+.summaryLabel span {
   display: block;
 }
 
-.briefLabel span {
+.briefLabel span,
+.summaryLabel span {
   margin-bottom: 6px;
   color: var(--dsw-alias-label-secondary);
   font-size: 12px;
@@ -19,7 +22,6 @@
 .summary {
   box-sizing: border-box;
   width: 100%;
-  resize: vertical;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 9px;
   background: var(--dsw-specific-input-major);
@@ -31,53 +33,99 @@
 .briefLabel textarea {
   min-height: 100px;
   padding: 10px;
+  resize: vertical;
 }
 
-.review {
-  margin: 12px 22px 0;
-  padding: 12px;
-  border: 1px solid var(--dsw-alias-state-business-tertiary);
-  border-radius: 10px;
-  background: var(--dsw-alias-bg-layer-1);
+.reviewDialog {
+  width: min(880px, 100%);
+  max-height: calc(100vh - 48px);
+  padding-bottom: 0;
+  gap: 0;
 }
 
-.reviewHeader,
-.reviewTitle,
-.reviewActions,
-.commitRow {
+.reviewContent {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.reviewBody {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: calc(100vh - 230px);
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.reviewLead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.reviewTitleLine,
+.reviewFooter {
   display: flex;
   align-items: center;
-}
-
-.reviewHeader {
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.reviewTitle,
-.reviewActions,
-.commitRow {
   gap: 8px;
 }
 
-.review h2 {
-  margin: 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  line-height: 20px;
+.reviewLead p {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
 }
 
-.review p {
-  margin: 3px 0 0;
+.planGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.planGrid > div {
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.planGrid dt,
+.planGrid dd {
+  overflow: hidden;
+  margin: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.planGrid dt {
   color: var(--dsw-alias-label-tertiary);
   font-size: 11px;
   line-height: 16px;
 }
 
+.planGrid dd {
+  margin-top: 2px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.summaryLabel {
+  min-height: 0;
+}
+
 .summary {
-  min-height: 180px;
-  margin-top: 12px;
-  padding: 11px;
+  min-height: min(360px, 42vh);
+  max-height: 48vh;
+  padding: 12px;
+  resize: none;
+  overflow: auto;
+  font-family: var(--dsw-font-mono);
+  font-size: 12px;
 }
 
 .briefLabel textarea:focus-visible,
@@ -87,8 +135,8 @@
 }
 
 .failure,
-.pending {
-  margin-top: 10px;
+.pending,
+.failureHint {
   padding: 9px 10px;
   border-radius: 8px;
   font-size: 12px;
@@ -98,25 +146,42 @@
 .failure {
   background: var(--dsw-alias-state-warn-tertiary);
   color: var(--dsw-alias-state-warn-label);
+  white-space: pre-wrap;
 }
 
-.pending {
+.pending,
+.failureHint {
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
 }
 
-.commitRow {
+.reviewFooter {
+  flex-wrap: wrap;
   justify-content: flex-end;
-  margin-top: 10px;
+  width: 100%;
+  padding: 16px 0 24px;
 }
 
-@media (max-width: 560px) {
-  .review {
-    margin-right: 14px;
-    margin-left: 14px;
+@media (max-width: 640px) {
+  .reviewDialog {
+    max-height: calc(100vh - 24px);
   }
 
-  .reviewHeader {
-    align-items: flex-start;
+  .reviewBody {
+    max-height: calc(100vh - 250px);
+  }
+
+  .reviewLead {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .planGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .reviewFooter {
+    align-items: stretch;
     flex-direction: column;
   }
 }

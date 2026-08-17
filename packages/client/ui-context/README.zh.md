@@ -22,9 +22,9 @@ Chat 保留每条原始记录，并增加链接回 Context 的持久“模型上
 
 ### 压缩所选范围
 
-“压缩所选”打开保留说明对话框。Preparation 在任何表层变更之前运行，并生成持久评审卡片，展示提供方调用数、分片数、所选 token 估算、摘要来源和可编辑 Markdown。
+“压缩所选”会打开一个可恢复对话框；准入、生成进度、失败、摘要编辑、重新生成与提交始终在这里完成。它会展示所选范围、摘要模型、direct 或 map/reduce 策略、上下文与输入预算、输出上限、尝试与完成调用次数、分片、摘要来源和可编辑 Markdown。
 
-用户可以保存修改、重新生成、丢弃或提交。只有非空摘要才能提交，并且只有宿主重新校验所选范围成功后才会生效。并发修改会让 preparation 保持可见并显示可操作错误，而不会把它应用到其他内容。
+关闭对话框会保留持久 preparation 与本地摘要草稿；页头操作可以重新打开它，不会把用户移回很长 Context 列表的开头。用户可以保存修改、重新生成、丢弃或提交。只有非空摘要才能提交，并且只有宿主重新校验所选范围成功后才会生效。并发修改会让 preparation 保持可见并显示可操作错误，而不会把它应用到其他内容。
 
 ### 召回检查点原文
 
@@ -32,7 +32,7 @@ Chat 保留每条原始记录，并增加链接回 Context 的持久“模型上
 
 ## 架构
 
-`SessionContextController` 是负责 Remote 调用、取消、去重、陈旧页面修复和不可变输出的 React-free 对象层。它只在 Context 视图挂载时订阅常驻客户端 Session，并且只在 `surfaceRevision` 变化时刷新。
+`SessionContextController` 是负责 Remote 调用、取消、去重、陈旧页面修复和不可变输出的 React-free 对象层。它只在 Context 视图挂载时订阅常驻客户端 Session。普通读取只在 `surfaceRevision` 变化时刷新；preparation 操作活动期间还会响应仅日志 Session 通知，因此持久计划与调用进度会在提供方调用结算前显示。
 
 Slot 注册拥有一份按 Session 持久化的查看 store，保存选择、详情、编辑器、preparation 与摘要草稿状态。业务组件通过标准四类 props share 接收框架 hook、store action 和收窄回调；它们不会接收 Cordis context 或 Remote 服务对象。
 

@@ -15,6 +15,7 @@ export interface ContextViewState {
   mode: ContextRewriteMode
   patchConfirmed: boolean
   prepareOpen: boolean
+  reviewOpen: boolean
   preservationBrief: string
   reviewPreparationId: CompactionPreparationId | null
   summaryDraft: string
@@ -34,9 +35,17 @@ type ContextViewActions = {
   openPreparation: (draft: ContextViewState) => void
   closePreparation: (draft: ContextViewState) => void
   setPreservationBrief: (draft: ContextViewState, brief: string) => void
-  reviewPreparation: (draft: ContextViewState, preparationId: CompactionPreparationId, summary: string) => void
+  reviewPreparation: (
+    draft: ContextViewState,
+    preparationId: CompactionPreparationId,
+    summary: string,
+    open: boolean,
+  ) => void
+  trackPreparation: (draft: ContextViewState, preparationId: CompactionPreparationId, summary: string) => void
+  openReview: (draft: ContextViewState) => void
   setSummaryDraft: (draft: ContextViewState, summary: string) => void
   closeReview: (draft: ContextViewState) => void
+  clearReview: (draft: ContextViewState) => void
 }
 
 /**
@@ -54,6 +63,7 @@ export function createContextViewStore(): EngineStoreHandle<ContextViewState, Co
       mode: 'edit-and-continue',
       patchConfirmed: false,
       prepareOpen: false,
+      reviewOpen: false,
       preservationBrief: '',
       reviewPreparationId: null,
       summaryDraft: '',
@@ -103,13 +113,21 @@ export function createContextViewStore(): EngineStoreHandle<ContextViewState, Co
       openPreparation: (draft) => { draft.prepareOpen = true },
       closePreparation: (draft) => { draft.prepareOpen = false },
       setPreservationBrief: (draft, brief) => { draft.preservationBrief = brief },
-      reviewPreparation: (draft, preparationId, summary) => {
+      reviewPreparation: (draft, preparationId, summary, open) => {
         draft.reviewPreparationId = preparationId
         draft.summaryDraft = summary
         draft.prepareOpen = false
+        draft.reviewOpen = open
       },
+      trackPreparation: (draft, preparationId, summary) => {
+        draft.reviewPreparationId = preparationId
+        draft.summaryDraft = summary
+      },
+      openReview: (draft) => { draft.reviewOpen = true },
       setSummaryDraft: (draft, summary) => { draft.summaryDraft = summary },
-      closeReview: (draft) => {
+      closeReview: (draft) => { draft.reviewOpen = false },
+      clearReview: (draft) => {
+        draft.reviewOpen = false
         draft.reviewPreparationId = null
         draft.summaryDraft = ''
         draft.preservationBrief = ''
