@@ -54,7 +54,7 @@ Web 详情面板向用户暴露同一套递归读取与字面搜索。面向模�
 
 ### 产品与包所有权
 
-Web 对话视图环把 Context 放在 Chat 与 Trajectory 之间。Context 视图虚拟化当前单元、分页读取较早单元、展示对话／系统／工具 token 估算、评审已准备摘要、编辑当前消息，并召回检查点原文。只有当较早页的代际和单元区间仍能与已加载尾部相接时，才会把它前插；并发上下文变更会触发新的尾页读取。Chat 渲染持久改写标记，Trajectory 渲染 preparation、改写与 context-run 生命周期记录。
+Web 对话视图环把 Context 放在 Chat 与 Trajectory 之间。Context 视图虚拟化当前单元、分页读取较早单元、展示对话／系统／工具 token 估算、评审已准备摘要、编辑当前消息，并召回检查点原文。每行都有明确的选择控件；范围始终连续，选择栏可以把第一个选中单元扩展到当前尾部。每条可编辑的用户提示词都有直接编辑操作，助手消息、后台注入、检查点与工具交换仍为只读。只有当较早页的代际和单元区间仍能与已加载尾部相接时，才会把它前插；并发上下文变更会触发新的尾页读取。Chat 渲染持久改写标记，Trajectory 渲染 preparation、改写与 context-run 生命周期记录。
 
 `@deepseek-ai/dsh-session-context` 负责宿主服务与生成的 Remote API。`@deepseek-ai/dsh-tool-session-context` 负责模型工具。`@deepseek-ai/dsh-client-ui-context` 负责 Context 视图与改写标记。Core Session 负责稳定 cut 与代际状态；Agent／AgentLoop 负责 context-run 准入；压缩包负责提供方无关的 preparation 记录与 basic map/reduce 提供方。
 

@@ -195,8 +195,7 @@ describe('web e2e: Session Context management', () => {
 
     await page.getByRole('button', { name: 'Close context unit', exact: true }).click()
     const currentUser = page.locator('[data-context-unit]').filter({ hasText: SECOND_PROMPT })
-    await currentUser.locator('button').first().click()
-    await page.getByRole('button', { name: 'Edit and continue' }).click()
+    await currentUser.getByRole('button', { name: 'Edit this user prompt', exact: true }).click()
     const editor = page.getByRole('dialog', { name: 'Edit context and continue' })
     await editor.locator('textarea').fill('Corrected current request.')
     const settled = scaffold.whenTurnSettled()
