@@ -97,6 +97,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.metricNote {
+  grid-column: 1 / -1;
+  margin: 0 2px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .error,
 .notice {
   display: flex;
@@ -130,7 +138,7 @@
 .list {
   flex: 1;
   min-height: 0;
-  padding: 8px 14px 78px;
+  padding: 8px 14px;
   overflow: auto;
 }
 
@@ -281,33 +289,6 @@
   outline-offset: -2px;
 }
 
-.selectionBar {
-  position: absolute;
-  right: 16px;
-  bottom: 14px;
-  left: 16px;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 9px 10px 9px 14px;
-  border: 1px solid var(--dsw-alias-border-inverted);
-  border-radius: 12px;
-  background: var(--dsw-specific-menu);
-  box-shadow: var(--dsw-shadow-lv2);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.selectionActions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
 @media (max-width: 900px) {
   .metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -327,8 +308,4 @@
     padding-left: 14px;
   }
 
-  .selectionBar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
 }

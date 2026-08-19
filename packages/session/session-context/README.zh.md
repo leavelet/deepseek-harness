@@ -23,9 +23,10 @@
 
 `ctx.sessionContext` 寻址一项实时 Agent，并导出生成的 Typert 宿主与 Client Remote contribution。
 
-- `inspect(agent, request, signal)` 捕获一份稳定表层 cut，返回从尾部开始的一页工具平衡单元、token 总量、路由元数据、代际状态和最近的持久 preparation。`beforeIndex` 是排他单元位置；`maxUnits` 受配置上限约束。
+- `inspect(agent, request, signal)` 捕获一份稳定表层 cut，返回从尾部开始的一页工具平衡单元、token 总量、路由元数据、代际状态、最近的持久 preparation，以及有效的 Session 压缩策略。`beforeIndex` 是排他单元位置；`maxUnits` 受配置上限约束。
 - `readUnit(agent, unitId, signal)` 返回一个当前单元的完整消息。它会拒绝陈旧、已遮蔽、格式错误或工具交换尚未闭合的身份。
 - `rewrite(agent, request, signal)` 执行空闲状态下的同 Session 替换。`edit-and-continue` 遮蔽选中单元到当前尾部，`patch` 只遮蔽该单元。请求必须指向已加载尾部，并且只有用户编写或先前 context-rewrite 消息可编辑。宿主保留图片块并替换文字。
+- `updateCompactionPolicy(agent, request, signal)` 针对 `expectedEventSeq` 对完整显式覆盖快照执行 compare-and-set，把校验与持久化委托给该 Agent 已解析的压缩提供方，并返回有效开关与提示词。空覆盖快照会恢复部署默认值。
 - `prepare(agent, request, signal)` 持久记录一项选中的平衡范围、准确模型容量计划、每次调用尝试，以及每次完成的 direct 或 map/reduce 调用，但不修改表层。失败的评审投影会区分尝试次数与完成次数。同一时间只能有一项 preparing、ready 或 committing preparation。
 - `editPreparation()`、`discardPreparation()` 与 `commitPreparation()` 修改、丢弃或提交持久评审状态。Commit 会在短暂空闲 maintenance 中重新校验成员关系、digest、价格、工具平衡与摘要缩减，再 flush 标准压缩 bracket。
 - `commitPreparationInTurn()` 在模型工具已经打开的轮次中执行同样的重新校验提交。
@@ -44,7 +45,7 @@
 
 ## 持久性与权限
 
-改写与压缩会追加替换消息及相关生命周期事实。它们不会删除旧消息、撤销文件系统或进程副作用，也不会改写 Chat。`edit-and-continue` 会先 flush 替换，再排入持久 context run；AgentLoop 直接从该代际派生下一次请求，不追加伪造用户提示词。
+改写与压缩会追加替换消息及相关生命周期事实。压缩策略变更会追加后写覆盖的 `compaction/policy` 记录，但不改变当前表层。这些操作不会删除旧消息、撤销文件系统或进程副作用，也不会改写 Chat。`edit-and-continue` 会先 flush 替换，再排入持久 context run；AgentLoop 直接从该代际派生下一次请求，不追加伪造用户提示词。
 
 检查点召回只会解析目标 Session 中持久 `compaction/summary` 所引用的 seq。附件引用保持原有已授权值；该服务不会增加跨 Session 读取路径或第二套历史存储。
 

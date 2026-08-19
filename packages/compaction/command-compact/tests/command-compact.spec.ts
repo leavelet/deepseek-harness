@@ -34,6 +34,14 @@ class StubCompactionEngine extends CompactionEngine {
   operation: (() => Promise<CompactionResult | null>) | undefined
   calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
 
+  override readPolicy(): never {
+    throw new Error('not used by command-compact tests')
+  }
+
+  override updatePolicy(): Promise<never> {
+    return Promise.reject(new Error('not used by command-compact tests'))
+  }
+
   override compactIfNeeded(
     _agent: CompactionAgentContext,
     _trigger: CompactionTrigger,
@@ -63,7 +71,6 @@ class StubCompactionEngine extends CompactionEngine {
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
       ? Promise.resolve(this.result === null ? null : this.appendResult(agent, this.result, sourceCommandId))
-      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- exercise arbitrary backend rejection values.
       : Promise.reject(this.failure)
   }
 

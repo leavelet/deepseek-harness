@@ -336,7 +336,18 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:168`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:242`](../packages/compaction/compaction/src/types.ts)
+
+<a id="compactionpolicy--log-only"></a>
+
+#### `compaction/policy` — log-only
+
+```ts persistence-catalog
+/** Last-wins Session overrides for automatic behavior and editable compaction prompts. */
+'compaction/policy': CompactionPolicyOverrides
+```
+
+来源：[`packages/compaction/compaction/src/types.ts:308`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationattempted--log-only"></a>
 
@@ -350,7 +361,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:201`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:275`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationcall--log-only"></a>
 
@@ -364,7 +375,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:206`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:280`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationdiscarded--log-only"></a>
 
@@ -377,7 +388,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:230`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:304`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationedited--log-only"></a>
 
@@ -394,7 +405,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[ContentBlock](subsystems/core.md)
 
-来源：[`packages/compaction/compaction/src/types.ts:217`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:291`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationfailed--log-only"></a>
 
@@ -410,7 +421,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:223`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:297`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationplanned--log-only"></a>
 
@@ -425,7 +436,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:195`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:269`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationready--log-only"></a>
 
@@ -442,7 +453,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[ContentBlock](subsystems/core.md)
 
-来源：[`packages/compaction/compaction/src/types.ts:211`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:285`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionpreparationrequested--log-only"></a>
 
@@ -453,7 +464,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 'compaction/preparation/requested': CompactionPreparationRequest
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:193`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:267`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionprune--log-only"></a>
 
@@ -479,7 +490,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:184`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:258`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionstart--log-only"></a>
 
@@ -499,7 +510,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/compaction/compaction/src/types.ts:113`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:185`](../packages/compaction/compaction/src/types.ts)
 
 <a id="compactionsummary--log-only"></a>
 
@@ -535,6 +546,8 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
   model: string
   /** The generation cap the summarize call sent, when one applied. */
   maxTokens?: number
+  /** Exact automatic instruction or reviewed-range template; absent on older records. */
+  prompt?: string
   /** Provider-reported token usage for the summarization request, when emitted. */
   usage?: TokenUsage
 } & (
@@ -555,7 +568,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 
 类型：[ContentBlock](subsystems/core.md) · [TokenUsage](subsystems/llm-streaming.md)
 
-来源：[`packages/compaction/compaction/src/types.ts:128`](../packages/compaction/compaction/src/types.ts)
+来源：[`packages/compaction/compaction/src/types.ts:200`](../packages/compaction/compaction/src/types.ts)
 
 ### `context/*`
 
@@ -576,7 +589,7 @@ export type SessionEvent<T extends SessionEventType = SessionEventType> = {
 }
 ```
 
-来源：[`packages/session/session-context/src/types.ts:223`](../packages/session/session-context/src/types.ts)
+来源：[`packages/session/session-context/src/types.ts:234`](../packages/session/session-context/src/types.ts)
 
 ### `feedback/*`
 

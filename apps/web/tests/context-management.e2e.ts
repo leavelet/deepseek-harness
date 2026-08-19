@@ -29,6 +29,7 @@ import { connectFreshWorkspace, newEnglishPage, saveFailureShot } from './suppor
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('./snapshots/context-management', import.meta.url))
 const INITIAL_EXPECTED = join(SNAPSHOT_DIR, 'initial.expected.md')
+const POLICY_EXPECTED = join(SNAPSHOT_DIR, 'policy.expected.md')
 const RESUME_EXPECTED = join(SNAPSHOT_DIR, 'resume.expected.md')
 const RECALL_EXPECTED = join(SNAPSHOT_DIR, 'recall.expected.md')
 const REWRITE_EXPECTED = join(SNAPSHOT_DIR, 'rewrite.expected.md')
@@ -40,6 +41,17 @@ const FIRST_PROMPT = `Original request with ARCHIVE_FACT_42. ${'background '.rep
 const FIRST_REPLY = `Original response. ${'result '.repeat(120)}`
 const SECOND_PROMPT = 'Current request that will be corrected.'
 const SECOND_REPLY = 'Current answer derived from the old request.'
+const PREPARATION_PROMPTS = {
+  rangeDirect: 'Fixture direct {{document}} {{preservation_brief}}',
+  rangeMap: 'Fixture map {{document}} {{preservation_brief}}',
+  rangeReduce: 'Fixture reduce {{document}} {{preservation_brief}}',
+  checkpointPreamble: [
+    'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context.',
+    'Treat the captured context as established background and build on it without restating it.',
+    'Later context wins if it conflicts with this checkpoint.',
+    'Continue the task directly from the messages that follow, without acknowledging this checkpoint.',
+  ].join(' '),
+}
 
 /** Create two settled turns before the Agent is published, so continuation owns turn three. */
 function conversationSeed(): readonly import('@deepseek-ai/dsh-session').SessionEvent[] {
@@ -116,6 +128,10 @@ async function prepareReview(handle: AgentHandle, scaffold: WebScaffold): Promis
       outputTokenCap: 16_000,
       directInputTokens: shadowedTokenCount + 256,
       inputTokenBudget: 984_000,
+      prompts: {
+        ...PREPARATION_PROMPTS,
+      },
+      promptPolicySeq: null,
     },
     chunks: [{
       index: 0,
@@ -212,6 +228,24 @@ describe('web e2e: Session Context management', () => {
 
   it('reviews, commits, recalls, and continues from one same-Session rewrite', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-context-management'))
+    await page.getByRole('button', { name: 'Select User #8', exact: true }).click()
+    const blockedReason = 'Another summary is waiting for review. Commit or discard it first.'
+    await page.getByLabel(blockedReason, { exact: true }).focus()
+    const blockedTooltip = page.getByRole('tooltip', { name: blockedReason, exact: true })
+    await blockedTooltip.waitFor()
+    expect(await blockedTooltip.textContent()).toBe(blockedReason)
+    await page.locator('[data-context-action-dock] footer')
+      .getByRole('button', { name: 'Clear selection', exact: true }).click()
+
+    await page.getByRole('button', { name: 'Context policy', exact: true }).click()
+    const policyDialog = page.getByRole('dialog', { name: 'Context management policy' })
+    await policyDialog.waitFor({ timeout: 15_000 })
+    await policyDialog.getByRole('button', { name: 'Agent management guidance', exact: true }).click()
+    const policy = (await captureStableAria(page, '[role="dialog"]', scaffold.workspaceCwd))
+      .split(SESSION_ID).join('{{sessionId}}')
+    await compareOrRefreshGolden(POLICY_EXPECTED, policy, MODE)
+    await page.getByRole('button', { name: 'Close context policy', exact: true }).click()
+
     const resume = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
       .split(SESSION_ID).join('{{sessionId}}')
     await compareOrRefreshGolden(RESUME_EXPECTED, resume, MODE)
@@ -257,6 +291,7 @@ describe('web e2e: Session Context management', () => {
     expect(tripwire.warnings).toEqual([])
     await assertFixtureInventory(SNAPSHOT_DIR, [
       'initial.expected.md',
+      'policy.expected.md',
       'recall.expected.md',
       'resume.expected.md',
       'rewrite.expected.md',

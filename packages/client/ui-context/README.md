@@ -6,11 +6,11 @@ Browser plugin for inspecting and changing the current model Context without cha
 
 ## User workflow
 
-Context appears between Chat and Trajectory. The header shows the current Context version, routed provider/model, unit count, and token estimates for conversation messages, system prompt, tool schemas, and the estimated total.
+Context appears between Chat and Trajectory. The header shows the current Context version, routed provider/model, unit count, and token estimates for conversation messages, system prompt, tool schemas, and the estimated total. The three composition figures use the token meter's fixed heuristic; the total is anchored to the provider's latest prompt usage and carried forward over subsequent surface changes, so it deliberately does not equal their sum.
 
 The unit list is virtualized and initially reads a bounded tail page. Each row shows role, non-default kind, durable seq span, estimated tokens, and a bounded preview. “Load earlier context” prepends a page only while it still joins the same generation; otherwise the controller refreshes the current tail.
 
-Each row starts with a visible selection check. Click the check or row to choose one unit, Shift-click another row to extend the contiguous range, or use “Select from here to end” to extend the first selected unit through the current Context tail. The selection bar reports unit and token totals. A range containing an unfinished tool exchange cannot be compacted.
+Each row starts with a visible selection check. Click the check or row to choose one unit, Shift-click another row to extend the contiguous range, or use “Select from here to end” to extend the first selected unit through the current Context tail. The persistent bottom action dock reports unit and token totals. When “Compact selection” is disabled, hover or keyboard focus explains the current blocker, including an unfinished tool exchange or an existing preparation that must be reviewed, regenerated, or discarded first.
 
 ### Edit and continue
 
@@ -24,7 +24,13 @@ Chat keeps every original row and adds a durable “Model context updated” mar
 
 “Compact selection” opens one recoverable dialog that remains the home for admission, generation progress, failure, summary editing, regeneration, and commit. It shows the selected range, summarization model, direct or map/reduce strategy, context and input budgets, output cap, attempted and completed calls, chunks, summary origin, and editable Markdown.
 
-Closing the dialog preserves the durable preparation and local summary draft; a header action reopens it without moving the user to the start of a long Context list. The user can save an edit, regenerate, discard, or commit. Commit is enabled only for a non-blank summary and succeeds only if the Host revalidates the selected range. A concurrent mutation leaves the preparation visible with an actionable error rather than applying it to different content.
+Closing the dialog preserves the durable preparation and local summary draft. A preparation row in the bottom action dock remains outside the virtual-list scroll, reports generating, awaiting-review, failed, or committing state, and reopens the dialog without moving the list. The user can save an edit, regenerate, discard, or commit. Commit is enabled only for a non-blank summary and succeeds only if the Host revalidates the selected range. A concurrent mutation leaves the preparation visible with an actionable error rather than applying it to different content.
+
+### Context policy
+
+“Context policy” opens a Session-scoped editor for two independent switches: automatic compaction and Agent context management. Deployment configuration remains the capability ceiling; a Session can disable an available behavior or restore its default, but cannot enable one the deployment omitted. With both switches off, context management is entirely human-controlled.
+
+The same dialog exposes the exact automatic instruction, direct/map/reduce range templates, checkpoint preamble, and Agent-management reminder. Each prompt can inherit its deployment default or carry a Session override; reset controls preserve that distinction. Range templates must retain `{{document}}` and `{{preservation_brief}}`. Saving affects later triggers, while a preparation already in progress keeps the prompt snapshot displayed in its review dialog.
 
 ### Recall checkpoint originals
 

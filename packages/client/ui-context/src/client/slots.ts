@@ -10,6 +10,8 @@ import type {
 import type {
   ContextRewriteMode,
   ContextRewriteResult,
+  ContextCompactionPolicy,
+  ContextCompactionPolicyOverrides,
   ContextPrepareRequest,
   ContextHistoryReadRequest,
   ContextHistoryReadResult,
@@ -38,6 +40,9 @@ export interface ContextViewInjected {
     mode: ContextRewriteMode
     continue: boolean
   }) => Promise<ContextActionResult<ContextRewriteResult>>
+  updateCompactionPolicy: (
+    overrides: ContextCompactionPolicyOverrides,
+  ) => Promise<ContextActionResult<ContextCompactionPolicy>>
   prepare: (request: ContextPrepareRequest) => Promise<ContextActionResult<ContextPreparation>>
   editPreparation: (request: ContextPreparationEditRequest) => Promise<ContextActionResult<ContextPreparation>>
   discardPreparation: (request: ContextPreparationRef) => Promise<ContextActionResult<{ discarded: true }>>

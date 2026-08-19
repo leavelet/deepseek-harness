@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-08-16-bounded-session-log-reads-and-packed-retention.md
-2026-08-16-bounded-session-log-reads-and-packed-retention.md: 2cf88f3b140cffe23cc1d02f04bd55dff3a9acc4
-2026-08-16-bounded-session-log-reads-and-packed-retention.zh.md: 93b5d5325a488b5f8991c34196feb71bd4e3f2f9
+2026-08-16-bounded-session-log-reads-and-packed-retention.md: ea59f343163a2c23bae84f5fc3e078a6afad3709
+2026-08-16-bounded-session-log-reads-and-packed-retention.zh.md: 84c631d7a11eda941a934ac5e61c8acfbf5b6ba8

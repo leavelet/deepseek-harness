@@ -12,6 +12,8 @@
 
 - **测量**：单例 `ctx.tokenMeter` 会在同一个已消费日志 revision 上，计量最新一份规范化已记录 envelope 与当前表层的 token 用量。因此，步骤边界的压力计量会包含实际系统提示词、工具、路由、assistant 完成、工具结果、缓冲上下文与 steering（中途引导）。
 - **路由策略**：主动压力从拥有最新持久提供方／模型路由的适配器解析容量，再将默认策略与可选的精确目标覆盖缩放为具体 token 预算。模型发现仍仅供参考，不参与此处的策略解析。
+- **Session 策略**：部署的 `auto`、`agentManagement` 与提示词值继续作为能力上限和默认值。后写覆盖的 `compaction/policy` 事件可以为一个 Session 禁用任一行为或覆盖单项提示词；compare-and-set 更新会阻止两个编辑器静默互相覆盖。
+- **Agent 管理**：启用时，只有已路由模型达到同一压力阈值，并且自动压缩已关闭或未能恢复安全压力，pre-step listener 才会公开运行时上下文提醒。压力回到阈值以下或 Agent 回到 idle 时，提醒会清除。只读压力判断使用 `TokenMeter.measureTotals()`，不会复制位置表层节点。
 - **不依赖模型的剪枝**：在压力或规范溢出符合条件后，可选的 [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.md) 服务会在选择范围之前改写超大工具结果。Compact-basic 通过 `ctx.tokenMeter` 重新测量；如果压力已回到安全范围，就跳过摘要，否则对已剪枝的表层进行摘要。低于压力的步骤检查绝不剪枝。
 - **保留**：压缩最旧的完整表层单元，同时保留近期尾部，并通过 [`dsh-compaction` 边界 helper](../compaction/README.md#tool-pairing-boundaries) 将切分点调整到工具调用／结果配对平衡的位置。轮次边界不会保护失控轮次内的旧步骤。尚未闭合且不可分的尾部会在闭合前拒绝压缩。当闭合的超大工具单元以文本型结果为可移除主体时，可选 pruner 可以修复它；不可分的非工具单元与不可剪枝的工具剩余部分不在范围内。
 - **收敛**：最多按 `compactionRetries` 重试头部检查点压缩；拒绝不能缩小源内容的摘要，如果重试仍无法回到阈值以下，则抛出异常。
@@ -43,9 +45,11 @@
 | `preparationMaxOutputTokens` | 否（默认 `128000`） | 应用模型与上下文上限之前的最大默认输出目标。 |
 | `preparationConcurrency` | 否（默认 `2`） | 可评审范围 preparation 期间同时活跃的提供方调用上限。 |
 | `modelPolicies` | 否（默认 `[]`） | 精确的 `{ provider, model, ...partialPolicy }` 覆盖；匹配使用两个字段，不依赖 `listModels()`。 |
-| `auto` | 否（默认 `true`） | 注册步骤边界压力与溢出恢复 listener。设为 `false` 则仅手动执行。 |
+| `auto` | 否（默认 `true`） | 启用自动步骤边界压力与溢出恢复。Agent 指导仍由 `agentManagement` 独立控制。 |
+| `agentManagement` | 否（默认 `true`） | 允许压力触发的 Agent 上下文管理指导。Session 策略可以禁用它，但不能启用部署已禁用的值。 |
+| `prompts` | 否 | 对自动指令、direct/map/reduce 范围模板、检查点前导和 Agent 管理指导的部分部署默认覆盖。每个值非空且最多 32,768 个字符；范围模板必须各包含一次 `{{document}}` 与 `{{preservation_brief}}`。 |
 
-每个 `modelPolicies` 配置项都接受上述策略字段，但不接受 `auto` 和 `modelPolicies` 自身。如果配置项提供任意一个保留字段，就替换默认策略的保留选择；否则继承保留设置。摘要提供方／模型在每个配置项内仍然成对。
+每个 `modelPolicies` 配置项都接受上述容量与摘要策略字段，但不接受 `auto`、`agentManagement`、`prompts` 和 `modelPolicies` 自身。如果配置项提供任意一个保留字段，就替换默认策略的保留选择；否则继承保留设置。摘要提供方／模型在每个配置项内仍然成对。
 
 适配器可能无法为有效动态路由返回容量，已解析容量也可能暴露无效的绝对保留预算。此时手动压力检查会抛出目标特定配置错误；自动 listener 会对该精确目标警告一次，并携带完整历史继续。不相关的操作性失败仍会独立可见。规范提供方溢出仍会尝试恢复，因为提供方已确立压缩的必要性。
 
@@ -69,7 +73,7 @@ export function apply(ctx: Context): void {
 }
 ```
 
-加载插件会注册 `ctx.compaction`。在该插件之前添加同级 [`dsh-compaction-tool-result-pruner`](../compaction-tool-result-pruner/README.md) 以启用可选的不依赖模型的处理阶段。当 `auto: true`（默认）时，它会在 token 压力下自动压缩。同级 [`dsh-command-compact`](../command-compact/README.md) 调用 `ctx.compaction.compactNow(...)`；编程调用方也可以直接使用任一 seam 操作。
+加载插件会注册 `ctx.compaction`。在该插件之前添加同级 [`dsh-compaction-tool-result-pruner`](../compaction-tool-result-pruner/README.md) 以启用可选的不依赖模型的处理阶段。当 `auto: true`（默认）时，它会在 token 压力下自动压缩；当 `agentManagement: true` 时，已组合的 Session Context 工具消费方可以公开条件提醒。同级 [`dsh-command-compact`](../command-compact/README.md) 调用 `ctx.compaction.compactNow(...)`；编程调用方也可以直接使用任一 seam 操作。
 
 例如，同一个压缩插件可以安全服务于容量不同的模型，并应用一项目标特定策略：
 
@@ -164,7 +168,7 @@ Rules:
 
 #### 模型看到的内容
 
-每次 map 调用接收一份所选规范上下文文档，每次 reduce 调用接收部分摘要。指令说明结果只替换该位置，禁止推断全局当前工作，要求 `Outcomes`、`Decisions and Constraints`、`Artifacts and State Changes`、`Commands, Errors, and Results`、`Background Facts Still in Force`、`Open Threads Originating Here` 与 `Literal Anchors` 七个章节，并携带可选保留说明。
+每次 map 调用接收一份所选规范上下文文档，每次 reduce 调用接收部分摘要。指令说明结果只替换该位置，禁止推断全局当前工作，要求 `Outcomes`、`Decisions and Constraints`、`Artifacts and State Changes`、`Commands, Errors, and Results`、`Background Facts Still in Force`、`Open Threads Originating Here` 与 `Literal Anchors` 七个章节，并携带可选保留说明。Direct/map/reduce 模板与检查点前导会在第一次提供方调用前捕获到持久 plan 中，因此之后的 Session 策略编辑不会改变进行中或已评审的 preparation。
 
 #### Token 影响
 
@@ -173,6 +177,20 @@ Rules:
 #### KV Cache 影响
 
 范围调用是彼此独立的位置局部请求，不承诺复用对话前缀。之后 commit 会保留所选范围之前的对话前缀，并从该位置开始使其失效。
+
+### Agent 管理运行时上下文
+
+#### 模型看到什么
+
+当 Session 启用 Agent 管理，并且请求压力达到已路由模型阈值、自动恢复又未能恢复安全余量时，下一次请求会把有效 `agentManagement` 文本作为动态运行时上下文。未满足该条件或 Session 禁用 Agent 管理时，不会出现提醒。
+
+#### Token 影响
+
+提醒只在压力需要处理期间贡献 token。其准确文本可由用户编辑，自身最多可能消耗配置的提示词上限；默认文本较短，会指引 Agent 使用有界 Context 检查与可评审范围压缩。
+
+#### KV Cache 影响
+
+只要有效提示词与需要状态不变，运行时上下文快照就保持字节稳定。进入或离开需要状态会追加一份取代先前内容的运行时上下文快照，并从该上下文变化位置开始使复用失效。
 
 ## 已知限制与暂缓事项
 

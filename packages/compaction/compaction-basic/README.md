@@ -12,6 +12,8 @@ This backend owns the compaction policy:
 
 - **Measurement** — the singleton `ctx.tokenMeter` prices the latest canonical logged envelope and current surface at one consumed-log revision. Step-boundary pressure therefore includes the actual system prompt, tools, routing, assistant completion, tool results, buffered context, and steering.
 - **Routed policy** — proactive pressure resolves capacity from the adapter that owns the latest durable provider/model route, then scales the default policy plus an optional exact-target override into concrete token budgets. Model discovery remains advisory and is not consulted.
+- **Session policy** — deployment `auto`, `agentManagement`, and prompt values remain the capability ceiling and defaults. A last-wins `compaction/policy` event can disable either behavior or override individual prompts for one Session; compare-and-set updates prevent two editors from silently overwriting each other.
+- **Agent management** — when enabled, the pre-step listener exposes a runtime-context reminder only after the routed model reaches the same pressure threshold and automatic compaction is disabled or fails to restore safe pressure. The reminder clears below the threshold and when the Agent returns idle. Pressure-only reads use `TokenMeter.measureTotals()` and do not copy positional surface nodes.
 - **Model-free pruning** — after pressure or canonical overflow qualifies, the optional [`ctx.toolResultPruner`](../compaction-tool-result-pruner/README.md) service rewrites oversized tool results before range selection. Compact-basic remeasures through `ctx.tokenMeter`, skips summarization when pressure becomes safe, and otherwise summarizes the pruned surface. Below-pressure step checks never prune.
 - **Retention** — compact the oldest whole surface units while preserving a recent tail and balanced tool-call/result cuts through the [`dsh-compaction` boundary helpers](../compaction/README.md#tool-pairing-boundaries). Turn boundaries do not protect old steps inside a runaway turn. An open indivisible tail declines until it closes. The optional pruner can repair an oversized closed tool unit when its text-bearing result is the removable bulk; indivisible non-tool units and non-prunable tool remainders remain out of scope.
 - **Convergence** — retry head-checkpoint compaction up to `compactionRetries`; reject a summary that does not shrink its source, and throw if retries cannot return below threshold.
@@ -43,9 +45,11 @@ Every setting is optional. Top-level policy fields are defaults for every routed
 | `preparationMaxOutputTokens` | no (default `128000`) | Maximum default output target before model and context caps. |
 | `preparationConcurrency` | no (default `2`) | Maximum concurrently active provider calls during reviewed range preparation. |
 | `modelPolicies` | no (default `[]`) | Exact `{ provider, model, ...partialPolicy }` overrides; matching uses both fields and does not depend on `listModels()`. |
-| `auto` | no (default `true`) | Register step-boundary pressure and overflow-recovery listeners. Set `false` for manual-only. |
+| `auto` | no (default `true`) | Enable automatic step-boundary pressure and overflow recovery. Agent guidance remains independently controlled by `agentManagement`. |
+| `agentManagement` | no (default `true`) | Permit pressure-triggered Agent context-management guidance. Session policy may disable it but cannot enable a deployment-disabled value. |
+| `prompts` | no | Partial deployment defaults for automatic instruction, direct/map/reduce range templates, checkpoint preamble, and Agent-management guidance. Each value is non-blank and at most 32,768 characters; range templates contain `{{document}}` and `{{preservation_brief}}` exactly once. |
 
-Every `modelPolicies` entry accepts the policy fields above except `auto` and `modelPolicies` itself. If an entry supplies either retention field, it replaces the default policy's retention choice; otherwise retention is inherited. Summarization provider/model remain a pair inside each entry.
+Every `modelPolicies` entry accepts the capacity and summarization policy fields above, but not `auto`, `agentManagement`, `prompts`, or `modelPolicies` itself. If an entry supplies either retention field, it replaces the default policy's retention choice; otherwise retention is inherited. Summarization provider/model remain a pair inside each entry.
 
 An adapter may return no capacity for a valid dynamic route, and resolved capacity may expose an invalid absolute retention budget. Manual pressure checks then throw a target-specific configuration error; the automatic listener warns once for that exact target and continues with full history. Unrelated operational failures remain independently visible. Canonical provider overflow still attempts recovery because the provider has already established that compaction is necessary.
 
@@ -69,7 +73,7 @@ export function apply(ctx: Context): void {
 }
 ```
 
-Loading the plugin registers `ctx.compaction`. Add [`dsh-compaction-tool-result-pruner`](../compaction-tool-result-pruner/README.md) as a sibling before this plugin to enable the optional model-free pass. With `auto: true` (the default) it compacts automatically under token pressure. The sibling [`dsh-command-compact`](../command-compact/README.md) calls `ctx.compaction.compactNow(...)`; programmatic callers may also use any seam operation directly.
+Loading the plugin registers `ctx.compaction`. Add [`dsh-compaction-tool-result-pruner`](../compaction-tool-result-pruner/README.md) as a sibling before this plugin to enable the optional model-free pass. With `auto: true` (the default) it compacts automatically under token pressure; with `agentManagement: true`, a composed Session Context tool consumer can surface the conditional reminder. The sibling [`dsh-command-compact`](../command-compact/README.md) calls `ctx.compaction.compactNow(...)`; programmatic callers may also use any seam operation directly.
 
 For example, the same compact plugin can safely serve models with different capacities and one target-specific policy:
 
@@ -164,7 +168,7 @@ The replayed system prompt, tools, and shadowed-region messages match the conver
 
 #### What the model sees
 
-Each map call receives one selected canonical context document and each reduce call receives partial summaries. The instruction says that the result replaces only this position, forbids inferring global current work, requires the seven sections `Outcomes`, `Decisions and Constraints`, `Artifacts and State Changes`, `Commands, Errors, and Results`, `Background Facts Still in Force`, `Open Threads Originating Here`, and `Literal Anchors`, and includes the optional preservation brief.
+Each map call receives one selected canonical context document and each reduce call receives partial summaries. The instruction says that the result replaces only this position, forbids inferring global current work, requires the seven sections `Outcomes`, `Decisions and Constraints`, `Artifacts and State Changes`, `Commands, Errors, and Results`, `Background Facts Still in Force`, `Open Threads Originating Here`, and `Literal Anchors`, and includes the optional preservation brief. The direct/map/reduce templates and checkpoint preamble are captured in the durable plan before the first provider call, so later Session policy edits cannot change an in-flight or reviewed preparation.
 
 #### Token effect
 
@@ -173,6 +177,20 @@ The selected range first receives the default output target `min(preparationMaxO
 #### KV Cache effect
 
 Range calls are independent position-local requests and do not promise reuse of the conversation prefix. A later commit preserves the conversation prefix before the selected range and invalidates it from that position.
+
+### Agent-management runtime context
+
+#### What the model sees
+
+When the Session enables Agent management and request pressure reaches the routed model threshold without automatic recovery restoring safe headroom, the next request receives the effective `agentManagement` text as dynamic runtime context. No reminder is present below that condition or when the Session disables Agent management.
+
+#### Token effect
+
+The reminder contributes only while pressure requires action. Its exact text is user-editable and may itself consume up to the configured prompt bound; the default is concise and directs the Agent to bounded Context inspection and reviewed range compaction.
+
+#### KV Cache effect
+
+The runtime-context snapshot remains byte-stable while the effective prompt and needed state stay unchanged. Entering or leaving the needed state appends a superseding runtime-context snapshot and invalidates reuse from that changed context position.
 
 ## Known Limitations and Deferred Work
 

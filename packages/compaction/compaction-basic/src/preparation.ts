@@ -11,6 +11,7 @@ import type {
   CompactionPreparationCall,
   CompactionPreparationChunk,
   CompactionPreparationPlan,
+  CompactionPreparationPrompts,
   CompactionPreparationProgress,
   CompactionPreparationRequest,
   CompactionPreparationStage,
@@ -22,6 +23,7 @@ import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { rangeSummarizationMessage } from './summarizer.ts'
 import type { RangeSummarizationInput, SummarizationInput, SummaryResult } from './summarizer.ts'
+import { rangePromptForStage } from './prompts.ts'
 
 interface PreparationDependencies {
   readonly meter: TokenMeter
@@ -35,6 +37,8 @@ interface PreparationDependencies {
   readonly minOutputTokens: number
   readonly maxOutputTokens: number
   readonly concurrency: number
+  readonly prompts: CompactionPreparationPrompts
+  readonly promptPolicySeq: number | null
   summarize(
     input: SummarizationInput,
     maxTokens: number,
@@ -101,6 +105,8 @@ export async function prepareSurfaceRegion(
     kind: 'range',
     stage: 'direct',
     document: directDocument,
+    promptTemplate: dependencies.prompts.rangeDirect,
+    checkpointPreamble: dependencies.prompts.checkpointPreamble,
     ...request.preservationBrief === undefined ? {} : { preservationBrief: request.preservationBrief },
   })
   const directInputBudget = dependencies.target.contextWindow - modelOutputCap
@@ -134,7 +140,7 @@ export async function prepareSurfaceRegion(
       signal,
       emit,
     )
-    return preparationResult(request, [chunk.descriptor], [call], call.summary)
+    return preparationResult(request, plan, [chunk.descriptor], [call], call.summary)
   }
 
   // One map/reduce output occupies at most one quarter of the context. The
@@ -152,6 +158,7 @@ export async function prepareSurfaceRegion(
     dependencies.meter,
     units,
     inputTokenBudget,
+    dependencies.prompts,
     request.preservationBrief,
   )
   const plan = preparationPlan(
@@ -197,6 +204,7 @@ export async function prepareSurfaceRegion(
       inputTokenBudget,
       request,
       allChunks.length,
+      dependencies.prompts,
     )
     if (reductionChunks.length >= values.length) {
       throw new Error(
@@ -227,6 +235,7 @@ export async function prepareSurfaceRegion(
   if (final === undefined) throw new Error('range compaction produced no summary calls')
   return preparationResult(
     request,
+    plan,
     allChunks,
     calls.sort((left, right) => left.index - right.index),
     final.summary,
@@ -253,6 +262,8 @@ function preparationPlan(
     outputTokenCap,
     directInputTokens,
     inputTokenBudget: dependencies.target.contextWindow - outputTokenCap,
+    prompts: structuredClone(dependencies.prompts),
+    promptPolicySeq: dependencies.promptPolicySeq,
   }
 }
 
@@ -281,6 +292,8 @@ async function executeChunk(
     kind: 'range',
     stage: chunk.descriptor.stage,
     document: chunk.document,
+    promptTemplate: rangePromptForStage(dependencies.prompts, chunk.descriptor.stage),
+    checkpointPreamble: dependencies.prompts.checkpointPreamble,
     ...preservationBrief === undefined ? {} : { preservationBrief },
   }, maxTokens, agent, signal)
   if (result.provider !== attempt.provider || result.model !== attempt.model) {
@@ -379,15 +392,16 @@ function chunkUnits(
   meter: TokenMeter,
   units: readonly CanonicalUnit[],
   inputTokenBudget: number,
+  prompts: CompactionPreparationPrompts,
   preservationBrief?: string,
 ): DocumentChunk[] {
-  assertRangeInputCanFit(meter, inputTokenBudget, 'map', preservationBrief)
+  assertRangeInputCanFit(meter, inputTokenBudget, 'map', prompts, preservationBrief)
   const chunks: DocumentChunk[] = []
   let pending: CanonicalUnit[] = []
   let pendingTokens = 0
   const flush = (): void => {
     if (pending.length === 0) return
-    appendMapGroup(meter, chunks, pending, inputTokenBudget, preservationBrief)
+    appendMapGroup(meter, chunks, pending, inputTokenBudget, prompts, preservationBrief)
     pending = []
     pendingTokens = 0
   }
@@ -407,13 +421,14 @@ function appendMapGroup(
   chunks: DocumentChunk[],
   units: readonly CanonicalUnit[],
   inputTokenBudget: number,
+  prompts: CompactionPreparationPrompts,
   preservationBrief?: string,
 ): void {
   const first = units[0]
   const last = units.at(-1)
   if (first === undefined || last === undefined) throw new Error('range preparation lost a map chunk boundary')
   const document = units.map(unit => unit.document).join('\n\n')
-  const inputTokens = estimateDocumentInput(meter, 'map', document, preservationBrief)
+  const inputTokens = estimateDocumentInput(meter, 'map', document, prompts, preservationBrief)
   if (inputTokens <= inputTokenBudget) {
     const index = chunks.length
     chunks.push(documentChunk(
@@ -431,11 +446,11 @@ function appendMapGroup(
   }
   if (units.length > 1) {
     const middle = Math.ceil(units.length / 2)
-    appendMapGroup(meter, chunks, units.slice(0, middle), inputTokenBudget, preservationBrief)
-    appendMapGroup(meter, chunks, units.slice(middle), inputTokenBudget, preservationBrief)
+    appendMapGroup(meter, chunks, units.slice(0, middle), inputTokenBudget, prompts, preservationBrief)
+    appendMapGroup(meter, chunks, units.slice(middle), inputTokenBudget, prompts, preservationBrief)
     return
   }
-  const documents = splitDocumentToFit(meter, document, inputTokenBudget, 'map', preservationBrief)
+  const documents = splitDocumentToFit(meter, document, inputTokenBudget, 'map', prompts, preservationBrief)
   for (const [part, value] of documents.entries()) {
     const index = chunks.length
     chunks.push(documentChunk(
@@ -445,7 +460,7 @@ function appendMapGroup(
       last.endSeq,
       part + 1,
       documents.length,
-      estimateDocumentInput(meter, 'map', value, preservationBrief),
+      estimateDocumentInput(meter, 'map', value, prompts, preservationBrief),
       value,
       [index],
     ))
@@ -459,8 +474,9 @@ function reduceChunks(
   inputTokenBudget: number,
   request: CompactionPreparationRequest,
   firstIndex: number,
+  prompts: CompactionPreparationPrompts,
 ): DocumentChunk[] {
-  assertRangeInputCanFit(meter, inputTokenBudget, 'reduce', request.preservationBrief)
+  assertRangeInputCanFit(meter, inputTokenBudget, 'reduce', prompts, request.preservationBrief)
   const documents: ReductionDocument[] = values.map((value, index) => ({
     body: `<partial-summary index="${index}" source-chunks="${value.chunkIndexes.join(',')}">\n${summaryText(value.summary)}\n</partial-summary>`,
     source: value.chunkIndexes,
@@ -477,6 +493,7 @@ function reduceChunks(
       inputTokenBudget,
       request,
       firstIndex,
+      prompts,
     )
     pending = []
     pendingCharacters = 0
@@ -498,10 +515,11 @@ function appendReductionGroup(
   inputTokenBudget: number,
   request: CompactionPreparationRequest,
   firstIndex: number,
+  prompts: CompactionPreparationPrompts,
 ): void {
   const source = [...new Set(documents.flatMap(item => item.source))].sort((left, right) => left - right)
   const document = `${documents.map(item => item.body).join('\n\n')}\n<source-chunks>${source.join(',')}</source-chunks>`
-  const inputTokens = estimateDocumentInput(meter, 'reduce', document, request.preservationBrief)
+  const inputTokens = estimateDocumentInput(meter, 'reduce', document, prompts, request.preservationBrief)
   if (inputTokens <= inputTokenBudget) {
     chunks.push(documentChunk(
       firstIndex + chunks.length,
@@ -523,8 +541,8 @@ function appendReductionGroup(
     )
   }
   const middle = Math.ceil(documents.length / 2)
-  appendReductionGroup(meter, chunks, documents.slice(0, middle), inputTokenBudget, request, firstIndex)
-  appendReductionGroup(meter, chunks, documents.slice(middle), inputTokenBudget, request, firstIndex)
+  appendReductionGroup(meter, chunks, documents.slice(0, middle), inputTokenBudget, request, firstIndex, prompts)
+  appendReductionGroup(meter, chunks, documents.slice(middle), inputTokenBudget, request, firstIndex, prompts)
 }
 
 /** Split one canonical unit document at grapheme boundaries until every request fits. */
@@ -533,9 +551,10 @@ function splitDocumentToFit(
   document: string,
   inputTokenBudget: number,
   stage: Extract<CompactionPreparationStage, 'map' | 'reduce'>,
+  prompts: CompactionPreparationPrompts,
   preservationBrief?: string,
 ): string[] {
-  const inputTokens = estimateDocumentInput(meter, stage, document, preservationBrief)
+  const inputTokens = estimateDocumentInput(meter, stage, document, prompts, preservationBrief)
   if (inputTokens <= inputTokenBudget) return [document]
   const maximumChars = Math.max(1, Math.floor(document.length * inputTokenBudget / inputTokens))
   const parts = splitByGraphemeChars(document, maximumChars)
@@ -545,7 +564,14 @@ function splitDocumentToFit(
       + `exceeding the model budget ${inputTokenBudget}`,
     )
   }
-  return parts.flatMap(part => splitDocumentToFit(meter, part, inputTokenBudget, stage, preservationBrief))
+  return parts.flatMap(part => splitDocumentToFit(
+    meter,
+    part,
+    inputTokenBudget,
+    stage,
+    prompts,
+    preservationBrief,
+  ))
 }
 
 /** Reject a context window that cannot fit the fixed range instruction itself. */
@@ -553,9 +579,10 @@ function assertRangeInputCanFit(
   meter: TokenMeter,
   inputTokenBudget: number,
   stage: Extract<CompactionPreparationStage, 'map' | 'reduce'>,
+  prompts: CompactionPreparationPrompts,
   preservationBrief?: string,
 ): void {
-  const minimum = estimateDocumentInput(meter, stage, '', preservationBrief)
+  const minimum = estimateDocumentInput(meter, stage, '', prompts, preservationBrief)
   if (minimum > inputTokenBudget) {
     throw new Error(
       `range compaction ${stage} instruction requires ${minimum} estimated input tokens, `
@@ -574,12 +601,15 @@ function estimateDocumentInput(
   meter: TokenMeter,
   stage: CompactionPreparationStage,
   document: string,
+  prompts: CompactionPreparationPrompts,
   preservationBrief?: string,
 ): number {
   return estimateRangeInput(meter, {
     kind: 'range',
     stage,
     document,
+    promptTemplate: rangePromptForStage(prompts, stage),
+    checkpointPreamble: prompts.checkpointPreamble,
     ...preservationBrief === undefined ? {} : { preservationBrief },
   })
 }
@@ -614,6 +644,8 @@ function renderBlock(block: ContentBlock): string {
       ...block.content.map(renderBlock),
       '</tool-result>',
     ].join('\n')
+    // ContentBlockMap is merge-extensible; retain an unknown block's literal payload.
+    default: return `<content-block>${JSON.stringify(block)}</content-block>`
   }
 }
 
@@ -674,12 +706,14 @@ function callFrom(
 /** Build one detached preparation result. */
 function preparationResult(
   request: CompactionPreparationRequest,
+  plan: CompactionPreparationPlan,
   chunks: readonly CompactionPreparationChunk[],
   calls: readonly CompactionPreparationCall[],
   summary: readonly ContentBlock[],
 ): CompactionPreparation {
   return {
     request: structuredClone(request),
+    plan: structuredClone(plan),
     chunks: chunks.map(chunk => structuredClone(chunk)),
     calls: calls.map(call => structuredClone(call)),
     summary: summary.map(block => structuredClone(block)),

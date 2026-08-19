@@ -15,6 +15,7 @@ import type {
   ResolvedRetention,
   ResolvedTargetPolicy,
 } from './types.ts'
+import { resolveCompactionPrompts, validateCompactionPromptOverrides } from './prompts.ts'
 
 /** Default request-pressure fraction for every routed model. */
 const DEFAULT_THRESHOLD_RATIO = 0.8
@@ -43,6 +44,8 @@ const BASIC_COMPACT_CONFIG_KEYS: ReadonlySet<string> = new Set([
   ...POLICY_CONFIG_KEYS,
   'modelPolicies',
   'auto',
+  'agentManagement',
+  'prompts',
 ])
 
 /** Complete exact-target override key set. */
@@ -74,6 +77,10 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   if (config.auto !== undefined && typeof config.auto !== 'boolean') {
     throw new Error('BasicCompactionConfig: auto must be a boolean')
   }
+  if (config.agentManagement !== undefined && typeof config.agentManagement !== 'boolean') {
+    throw new Error('BasicCompactionConfig: agentManagement must be a boolean')
+  }
+  if (config.prompts !== undefined) validateCompactionPromptOverrides(config.prompts)
 
   const thresholdRatio = config.thresholdRatio ?? DEFAULT_THRESHOLD_RATIO
   const retention = resolveRetention(config, { retainRatio: DEFAULT_RETAIN_RATIO })
@@ -115,6 +122,8 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     preparationConcurrency: config.preparationConcurrency ?? 2,
     modelPolicies,
     auto: config.auto ?? true,
+    agentManagement: config.agentManagement ?? true,
+    prompts: resolveCompactionPrompts(config.prompts),
   })
 }
 

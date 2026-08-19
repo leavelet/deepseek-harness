@@ -15,6 +15,7 @@
   - definition: Full request about 827 / 984k available
   - term: Output cap
   - definition: 16k / default target 16k
+  - group: View prompts captured for this preparation
   - text: Editable summary
   - textbox "Editable summary": "## Background Facts Still in Force - ARCHIVE_FACT_42 ## Open Threads Originating Here - Continue the current request."
   - button "Continue later"

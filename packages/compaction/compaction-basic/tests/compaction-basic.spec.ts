@@ -5,6 +5,11 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+import {
+  DEFAULT_COMPACTION_PROMPTS,
+  MAX_COMPACTION_PROMPT_CHARS,
+  renderRangePrompt,
+} from '@deepseek-ai/dsh-compaction-basic/src/prompts.ts'
 import { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import {
   resolveCompactSpec,
@@ -97,10 +102,14 @@ function summarizedText(input: SummarizationInput): string {
 
 /** A minimal replayed prefix carrying one user message of the given text. */
 function promptInput(text: string): SummarizationInput {
-  return { messages: [createUserMessage({
-    content: [{ type: 'text', text }],
-    source: { kind: 'plugin', plugin: 'test' },
-  })] }
+  return {
+    messages: [createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'plugin', plugin: 'test' },
+    })],
+    prompt: DEFAULT_COMPACTION_PROMPTS.automatic,
+    checkpointPreamble: DEFAULT_COMPACTION_PROMPTS.checkpointPreamble,
+  }
 }
 
 /** Closed two-message turns followed by one open turn for durable compaction events. */
@@ -303,6 +312,8 @@ describe('compact configuration and defaults', () => {
       preparationConcurrency: 2,
       modelPolicies: [],
       auto: true,
+      agentManagement: true,
+      prompts: DEFAULT_COMPACTION_PROMPTS,
     })
     expect(Object.isFrozen(resolved)).toBe(true)
   })
@@ -487,6 +498,144 @@ describe('compact configuration and defaults', () => {
 
 })
 
+describe('Session compaction policy', () => {
+  it('persists compare-and-set switches and prompt overrides, then resets to deployment defaults', async () => {
+    const ctx = createContext()
+    void new SessionStore(ctx)
+    const compact = new TestCompactionEngine(ctx)
+    const session = conversation(1)
+    ctx.sessions.enter(session)
+    const owner = agent(session, MODEL)
+
+    const initial = compact.readPolicy(owner)
+    expect(initial).toMatchObject({
+      eventSeq: null,
+      automatic: { available: true, enabled: true, overridden: false },
+      agentManagement: { available: true, enabled: true, overridden: false },
+      prompts: { overridden: [] },
+    })
+    expect(compact.readPolicy(owner)).toBe(initial)
+
+    const changed = await compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: {
+        automaticEnabled: false,
+        agentManagementEnabled: false,
+        prompts: { automatic: 'Session automatic prompt' },
+      },
+    }, SIGNAL)
+    expect(changed).toMatchObject({
+      automatic: { enabled: false, overridden: true },
+      agentManagement: { enabled: false, overridden: true },
+      prompts: {
+        effective: { automatic: 'Session automatic prompt' },
+        overridden: ['automatic'],
+      },
+    })
+    expect(changed.eventSeq).toBeTypeOf('number')
+    expect(changed).not.toBe(initial)
+    expect(compact.readPolicy(owner)).toBe(changed)
+    await expect(compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: {},
+    }, SIGNAL)).rejects.toThrow(/policy changed before update/)
+
+    const reset = await compact.updatePolicy(owner, {
+      expectedEventSeq: changed.eventSeq,
+      overrides: {},
+    }, SIGNAL)
+    expect(reset).toMatchObject({
+      automatic: { enabled: true, overridden: false },
+      agentManagement: { enabled: true, overridden: false },
+      prompts: { effective: DEFAULT_COMPACTION_PROMPTS, overridden: [] },
+    })
+  })
+
+  it('validates range placeholders and keeps deployment-disabled behavior unavailable', async () => {
+    const ctx = createContext()
+    void new SessionStore(ctx)
+    const compact = new TestCompactionEngine(ctx, { auto: false, agentManagement: false })
+    const session = conversation(1)
+    ctx.sessions.enter(session)
+    const owner = agent(session, MODEL)
+
+    await expect(compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: { prompts: { rangeMap: 'missing required placeholders' } },
+    }, SIGNAL)).rejects.toThrow(/must contain \{\{document\}\} exactly once/)
+
+    const state = await compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: { automaticEnabled: true, agentManagementEnabled: true },
+    }, SIGNAL)
+    expect(state.automatic).toMatchObject({ available: false, enabled: false, overridden: true })
+    expect(state.agentManagement).toMatchObject({ available: false, enabled: false, overridden: true })
+  })
+
+  it('rejects malformed policy fields and every unsafe prompt-template form', async () => {
+    const ctx = createContext()
+    void new SessionStore(ctx)
+    const compact = new TestCompactionEngine(ctx)
+    const session = conversation(1)
+    ctx.sessions.enter(session)
+    const owner = agent(session, MODEL)
+    const rangePrefix = '{{document}}\n{{preservation_brief}}\n'
+    const invalid: Array<[unknown, RegExp]> = [
+      [{ unknown: true }, /unknown key "unknown"/],
+      [{ automaticEnabled: 'yes' }, /automaticEnabled must be a boolean/],
+      [{ agentManagementEnabled: 1 }, /agentManagementEnabled must be a boolean/],
+      [{ prompts: { unknown: 'x' } }, /compaction prompts: unknown key "unknown"/],
+      [{ prompts: { automatic: ' ' } }, /must contain visible text/],
+      [{ prompts: { automatic: 'x'.repeat(MAX_COMPACTION_PROMPT_CHARS + 1) } }, /exceeds 32768 characters/],
+      [{ prompts: { rangeDirect: `${rangePrefix}{{unknown}}` } }, /unknown placeholder/],
+      [{ prompts: { rangeDirect: `${rangePrefix}{{document}}` } }, /must contain \{\{document\}\} exactly once/],
+      [{ prompts: { rangeDirect: `${rangePrefix}dangling {{` } }, /unmatched placeholder delimiter/],
+      [{ prompts: { agentManagement: 'manage {{context}}' } }, /cannot contain system-prompt variable delimiters/],
+    ]
+    for (const [overrides, pattern] of invalid) {
+      await expect(compact.updatePolicy(owner, {
+        expectedEventSeq: null,
+        overrides: overrides as never,
+      }, SIGNAL)).rejects.toThrow(pattern)
+    }
+    expect([...session.readLog().valuesOf(['compaction/policy'])]).toHaveLength(0)
+    expect(renderRangePrompt(
+      'Document: {{document}}\nBrief: {{preservation_brief}}',
+      'selected context',
+    )).toBe('Document: selected context\nBrief: (none)')
+  })
+
+  it('serializes concurrent compare-and-set updates and skips durable no-op replacements', async () => {
+    const ctx = createContext()
+    void new SessionStore(ctx)
+    const compact = new TestCompactionEngine(ctx)
+    const session = conversation(1)
+    ctx.sessions.enter(session)
+    const owner = agent(session, MODEL)
+
+    const first = compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: { automaticEnabled: false },
+    }, SIGNAL)
+    const second = compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: { agentManagementEnabled: false },
+    }, SIGNAL)
+    const results = await Promise.allSettled([first, second])
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
+
+    const current = compact.readPolicy(owner)
+    const before = [...session.readLog().valuesOf(['compaction/policy'])]
+    const unchanged = await compact.updatePolicy(owner, {
+      expectedEventSeq: current.eventSeq,
+      overrides: current.overrides,
+    }, SIGNAL)
+    expect(unchanged).toBe(current)
+    expect([...session.readLog().valuesOf(['compaction/policy'])]).toEqual(before)
+  })
+})
+
 describe('pressure measurement and retention', () => {
   const compactConfig: BasicCompactionConfig = {
     auto: false,
@@ -625,6 +774,8 @@ describe('pressure measurement and retention', () => {
     expect(result).not.toBeNull()
     expect(result?.shadowedSeqs.length).toBeGreaterThan(2)
     expect(session.surface.nodes.length).toBeLessThan(8)
+    expect([...session.readLog().reverseValuesOf(['compaction/summary'])][0]?.data.prompt)
+      .toBe(DEFAULT_COMPACTION_PROMPTS.automatic)
   })
 
   it('counts the durable routed request envelope without putting it on the surface', async () => {
@@ -1164,6 +1315,10 @@ class ExposedCompactionEngine extends BasicCompactionEngine {
   }> {
     return this.summarize(input, owner, signal)
   }
+
+  resolvePreparation(owner: Agent, signal: AbortSignal = SIGNAL) {
+    return this.resolvePreparationTarget(this.config, owner, signal)
+  }
 }
 
 async function summarizerHarness(
@@ -1182,6 +1337,24 @@ async function summarizerHarness(
 }
 
 describe('default one-shot summarizer', () => {
+  it('resolves reviewed-range capacity and rejects a route without context metadata', async () => {
+    const ctx = createContext(4_096)
+    const compact = new ExposedCompactionEngine(ctx, { auto: false })
+    await expect(compact.resolvePreparation(agent(conversation(1), MODEL))).resolves.toEqual({
+      provider: MODEL,
+      model: MODEL,
+      contextWindow: 4_096,
+    })
+
+    const missing = new Context()
+    void new LlmRuntime(missing)
+    void new TokenMeter(missing)
+    missing.llm.registerAdapter([MODEL], new RoutedContextAdapter({}))
+    const missingCompact = new ExposedCompactionEngine(missing, { auto: false })
+    await expect(missingCompact.resolvePreparation(agent(conversation(1), MODEL)))
+      .rejects.toThrow(`range compaction requires context capacity for ${MODEL}/${MODEL}`)
+  })
+
   it('requires complete raw output when a subclass marks one local LLM stream call', () => {
     expectTypeOf<{
       summary: ContentBlock[]
@@ -1254,6 +1427,8 @@ describe('default one-shot summarizer', () => {
       system: 'REPLAYED SYSTEM',
       tools,
       messages: [prefix],
+      prompt: DEFAULT_COMPACTION_PROMPTS.automatic,
+      checkpointPreamble: DEFAULT_COMPACTION_PROMPTS.checkpointPreamble,
     }, agent(conversation(1), MODEL))
 
     expect(adapter.lastOptions?.system).toBe('REPLAYED SYSTEM')
@@ -1294,6 +1469,8 @@ describe('default one-shot summarizer', () => {
     const output = await compact.runSummarize({
       system: 'WARM SYSTEM',
       messages: [prefix],
+      prompt: DEFAULT_COMPACTION_PROMPTS.automatic,
+      checkpointPreamble: DEFAULT_COMPACTION_PROMPTS.checkpointPreamble,
     }, agent(conversation(1), 'fallback'))
 
     expect(output).toMatchObject({
@@ -1481,13 +1658,99 @@ describe('automatic listener and loader composition', () => {
       retainTokens: 180,
     })
     const pressured = conversation(4)
-    await preStep(ctx, agent(pressured, 'unconfigured-agent-fallback'))
+    const pressuredAgent = agent(pressured, 'unconfigured-agent-fallback')
+    await preStep(ctx, pressuredAgent)
     expect(pressured.events.some(event => event.type === 'compaction/summary')).toBe(true)
+    expect(compact.readPolicy(pressuredAgent).agentManagementNeeded).toBe(false)
 
     const small = conversation(1)
     await preStep(ctx, agent(small, MODEL))
     expect(small.events.some(event => event.type === 'compaction/start')).toBe(false)
     expect(compact.calls).toHaveLength(1)
+  })
+
+  it('requests Agent context management only when automatic compaction is off and pressure reaches the threshold', async () => {
+    const ctx = createContext()
+    const compact = new TestCompactionEngine(ctx, {
+      auto: false,
+      agentManagement: true,
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+    })
+    const pressured = agent(conversation(4), MODEL)
+    await preStep(ctx, pressured)
+    expect(compact.readPolicy(pressured).agentManagementNeeded).toBe(true)
+    expect(compact.calls).toHaveLength(0)
+
+    const safe = agent(conversation(1), MODEL)
+    await preStep(ctx, safe)
+    expect(compact.readPolicy(safe).agentManagementNeeded).toBe(false)
+  })
+
+  it('requests Agent management after automatic compaction fails and clears it when the Agent becomes idle', async () => {
+    const ctx = createContext()
+    const compact = new TestCompactionEngine(ctx, {
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+    })
+    compact.error = new Error('summary provider unavailable')
+    const owner = agent(conversation(4), MODEL)
+
+    await preStep(ctx, owner)
+    expect(compact.readPolicy(owner).agentManagementNeeded).toBe(true)
+
+    agentEvents(ctx, owner).emit('agent/status', { status: 'idle' })
+    expect(compact.readPolicy(owner).agentManagementNeeded).toBe(false)
+  })
+
+  it('does not request Agent management after automatic failure when that behavior is disabled', async () => {
+    const ctx = createContext()
+    const compact = new TestCompactionEngine(ctx, {
+      agentManagement: false,
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+    })
+    compact.error = new Error('summary provider unavailable')
+    const owner = agent(conversation(4), MODEL)
+
+    await preStep(ctx, owner)
+    expect(compact.readPolicy(owner).agentManagementNeeded).toBe(false)
+  })
+
+  it('requests Agent management when the routed adapter omits required capacity metadata', async () => {
+    const ctx = new Context()
+    void new LlmRuntime(ctx)
+    void new TokenMeter(ctx)
+    ctx.llm.registerAdapter([MODEL], new RoutedContextAdapter({}))
+    const compact = new TestCompactionEngine(ctx, {
+      auto: false,
+      agentManagement: true,
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+    })
+    const owner = agent(conversation(1), MODEL)
+
+    await preStep(ctx, owner)
+    expect(compact.readPolicy(owner).agentManagementNeeded).toBe(true)
+  })
+
+  it('performs no automatic or Agent-directed context work when both Session switches are off', async () => {
+    const ctx = createContext()
+    void new SessionStore(ctx)
+    const compact = new TestCompactionEngine(ctx, {
+      thresholdRatio: 0.5,
+      retainTokens: 180,
+    })
+    const owner = agent(conversation(4), MODEL)
+    ctx.sessions.enter(owner.session)
+    await compact.updatePolicy(owner, {
+      expectedEventSeq: null,
+      overrides: { automaticEnabled: false, agentManagementEnabled: false },
+    }, SIGNAL)
+
+    await preStep(ctx, owner)
+    expect(compact.calls).toHaveLength(0)
+    expect(compact.readPolicy(owner).agentManagementNeeded).toBe(false)
   })
 
   it('skips pre-step pressure when the step signal is already aborted', async () => {

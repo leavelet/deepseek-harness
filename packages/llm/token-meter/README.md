@@ -10,13 +10,14 @@ The estimator has no settings. It intentionally uses one fixed heuristic: four c
 
 ## Measurement contract
 
-`ctx.tokenMeter` directly exposes three operations:
+`ctx.tokenMeter` directly exposes four operations:
 
 - `measure(session, requestHeader?)` returns request pressure and the current priced surface at one consumed-log revision.
+- `measureTotals(session, requestHeader?)` returns the same request and surface totals without copying positional nodes.
 - `measureRange(session, from, to, requestHeader?)` returns the same totals while copying only one half-open positional surface range.
 - `estimateMessage(message)` prices one message with the fixed heuristic.
 
-Both measurement methods synchronize once and return detached, deeply immutable values. `totalTokens` is request-and-response pressure, while `surfaceTokens` is the complete surface-only heuristic total. A `requestHeader` override affects pressure fields only; the surface fields still describe the current session. `measure()` clones every positional node; `measureRange()` validates `from..to`, reports `rangeStart`, and clones only that slice.
+All measurement methods synchronize once and return detached, deeply immutable values. `totalTokens` is request-and-response pressure, while `surfaceTokens` is the complete surface-only heuristic total. A `requestHeader` override affects pressure fields only; the surface fields still describe the current session. `measure()` clones every positional node, `measureTotals()` copies no nodes, and `measureRange()` validates `from..to`, reports `rangeStart`, and clones only that slice.
 
 The fold tracks full request-header snapshots, step boundaries, surface appends and replacements, successful assistant messages, provider usage, and the chunk seqs cited by each assistant message. Provider usage is reused only when the latest successful call's canonical request envelope matches the measured envelope and its total is no lower than that call's full heuristic anchor; a later success replaces the earlier anchor. Otherwise the complete current envelope and surface are estimated. Surface changes remain signed relative to a matching anchor, including negative deltas after shrinking replacements.
 
@@ -64,6 +65,6 @@ No direct invalidation; the named consumer owns any request-prefix changes.
 ## Known Limitations and Deferred Work
 
 - **The fixed heuristic is approximate** — content without reusable provider usage is priced by character count plus structural overhead, not an exact provider tokenizer or request serializer.
-- **Complete measurement clones the current surface** — consumers that need only selected positions must use `measureRange()`; pressure policy that compares the complete surface still pays O(surface).
+- **Complete measurement clones the current surface** — totals-only consumers use `measureTotals()`, and consumers that need selected positions use `measureRange()`.
 - **Provider usage is only reusable for an identical canonical envelope** — prompt, prefix, tools, provider, model, or call-config changes deliberately fall back to full heuristic estimation.
 - **Missing legacy source seqs are handled conservatively** — assistant messages without `sourceEventSeqs` cannot distinguish provider output from listener rewrites, so the fold avoids claiming a known empty or exact chunk stream.

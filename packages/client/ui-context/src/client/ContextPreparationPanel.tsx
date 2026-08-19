@@ -206,6 +206,25 @@ export function ContextPreparationPanel({
           </dl>
         )}
 
+        {plan?.prompts !== undefined && (
+          <details className={css.promptSnapshot}>
+            <summary>{t('review.promptsUsed')}</summary>
+            <div className={css.promptSnapshotBody}>
+              {([
+                ['rangeDirect', plan.prompts.rangeDirect],
+                ['rangeMap', plan.prompts.rangeMap],
+                ['rangeReduce', plan.prompts.rangeReduce],
+                ['checkpointPreamble', plan.prompts.checkpointPreamble],
+              ] as const).map(([key, value]) => (
+                <label key={key}>
+                  <span>{t(`policy.prompt.${key}`)}</span>
+                  <textarea readOnly value={value} />
+                </label>
+              ))}
+            </div>
+          </details>
+        )}
+
         {failed && preparation.error !== undefined && <div className={css.failure}>{preparation.error}</div>}
         {operationError !== null && operationError !== preparation.error && (
           <div className={css.failure}>{operationError}</div>

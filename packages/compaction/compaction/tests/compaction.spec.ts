@@ -22,6 +22,14 @@ class StubCompactionEngine extends CompactionEngine {
   /** Records the signal handed to the most recent call, to prove it threads through. */
   lastSignal: AbortSignal | undefined
 
+  override readPolicy(): never {
+    throw new Error('stub policy is not configured')
+  }
+
+  override updatePolicy(): Promise<never> {
+    return Promise.reject(new Error('stub policy is not configured'))
+  }
+
   override async compactIfNeeded(
     _agent: CompactionAgentContext,
     _trigger: CompactionTrigger,

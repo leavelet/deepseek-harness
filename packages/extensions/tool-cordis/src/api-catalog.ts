@@ -481,6 +481,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the compaction result, or `null` if no compaction was needed.',
       },
       {
+        signature: 'abstract readPolicy(agent: CompactionAgentContext): CompactionSessionPolicy',
+        description: 'Read deployment defaults, durable Session overrides, and the effective automatic/Agent-management policy without materializing the Session log.',
+        parameters: [{ name: 'agent', description: 'Agent whose composition and Session select the policy.' }],
+        returns: 'detached effective policy and exact prompt values.',
+      },
+      {
+        signature: 'abstract updatePolicy( agent: CompactionAgentContext, request: CompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>',
+        description: 'Durably replace one Session\'s complete policy override snapshot. Implementations compare CompactionPolicyUpdateRequest.expectedEventSeq before appending, flush before returning, and do not cancel an active compaction.',
+        parameters: [{ name: 'agent', description: 'Agent whose Session owns the override.' }, { name: 'request', description: 'compare-and-set replacement of every explicit override.' }, { name: 'signal', description: 'request cancellation for validation and durability.' }],
+        returns: 'the committed effective policy.',
+      },
+      {
         signature: 'abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId, ): Promise<CompactionResult | null>',
         description: 'Explicitly compact useful history even below automatic pressure thresholds. Implementations synchronously start an idle task before any asynchronous work, select a useful range without writing on a no-op, then append a standalone `compaction/start` before summarization. That durable marker is the compaction lock until one `compaction/end` attempt. Later waking prompts remain accepted in FIFO order and start only after the optional durability checkpoint and idle-task settlement. Context injected while the summary runs may sit between the marker pair; only the selected span must remain stable.',
         parameters: [{ name: 'agent', description: 'idle agent whose durable history should be compacted.' }, { name: 'signal', description: 'cancellation scoped to this compaction request.' }, { name: 'sourceCommandId', description: 'initiating command identity for a manual compaction.' }],
@@ -1048,6 +1060,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'agent', description: 'live Agent whose Session is inspected.' }, { name: 'request', description: 'tail-first unit page bounds, capped by service configuration.' }, { name: 'signal', description: 'cancellation for cooperative unit construction.' }],
         returns: 'token totals, current units, and recent durable preparations from the same capture.',
         throws: ['when cancelled, page bounds are invalid, or Session and token-meter captures disagree.'],
+      },
+      {
+        signature: '@Remote(\'updateCompactionPolicy\') updateCompactionPolicy( agent: Agent, request: ContextCompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>',
+        description: 'Durably replace Session compaction switches and prompt overrides.',
+        parameters: [{ name: 'agent', description: 'live Agent whose Session owns the policy.' }, { name: 'request', description: 'complete override snapshot and expected policy event.' }, { name: 'signal', description: 'cancellation for validation and persistence.' }],
+        returns: 'committed effective policy.',
       },
       {
         signature: '@Remote(\'readUnit\') readUnit(agent: Agent, unitId: ContextUnitId, signal: AbortSignal): ContextUnitDetail',
@@ -1969,6 +1987,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Measure current request pressure and surface through the durable tail.\n\nProvider usage is reused only when the latest successful call\'s canonical request envelope matches `requestHeader` and its total is no lower than that call\'s full heuristic anchor; otherwise the complete envelope and surface are heuristically repriced.\n\n`requestHeader` affects request pressure only; surface fields always describe the current session surface. Every call clones those positional nodes, so measurement is O(surface).',
         parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
         returns: 'a detached deeply immutable pressure and surface measurement.',
+      },
+      {
+        signature: 'measureTotals(session: Session, requestHeader?: EpochHeader): TokenMeasurementTotals',
+        description: 'Measure current request and surface totals without copying positional nodes.',
+        parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
+        returns: 'detached deeply immutable pressure and surface totals.',
       },
       {
         signature: 'measureRange( session: Session, from: number, to: number, requestHeader?: EpochHeader, ): TokenRangeMeasurement',
@@ -2942,15 +2966,27 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CompactionEngine',
-    declaration: 'export abstract class CompactionEngine extends Service {\n    constructor(ctx: Context);\n    abstract compactIfNeeded(agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal): Promise<CompactionResult | null>;\n    abstract compactNow(agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId): Promise<CompactionResult | null>;\n    abstract compactRegion(start: number, end: number, agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionResult>;\n    abstract prepareRegion(request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>): Promise<CompactionPreparation>;\n    abstract commitPrepared(preparation: CompactionPreparation, summary: readonly import(\'@deepseek-ai/dsh-llm\').ContentBlock[], source: \'generated\' | \'human\' | \'model\', admission: \'idle\' | \'current-turn\', agent: ManualCompactAgentContext, signal: AbortSignal): Promise<CompactionResult>;\n}',
+    declaration: 'export abstract class CompactionEngine extends Service {\n    constructor(ctx: Context);\n    abstract compactIfNeeded(agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal): Promise<CompactionResult | null>;\n    abstract readPolicy(agent: CompactionAgentContext): CompactionSessionPolicy;\n    abstract updatePolicy(agent: CompactionAgentContext, request: CompactionPolicyUpdateRequest, signal: AbortSignal): Promise<CompactionSessionPolicy>;\n    abstract compactNow(agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId): Promise<CompactionResult | null>;\n    abstract compactRegion(start: number, end: number, agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionResult>;\n    abstract prepareRegion(request: CompactionPreparationRequest, agent: CompactionAgentContext, signal: AbortSignal, onProgress: (progress: CompactionPreparationProgress) => Promise<void>): Promise<CompactionPreparation>;\n    abstract commitPrepared(preparation: CompactionPreparation, summary: readonly import(\'@deepseek-ai/dsh-llm\').ContentBlock[], source: \'generated\' | \'human\' | \'model\', admission: \'idle\' | \'current-turn\', agent: ManualCompactAgentContext, signal: AbortSignal): Promise<CompactionResult>;\n}',
+  },
+  {
+    name: 'CompactionFeaturePolicy',
+    declaration: 'export interface CompactionFeaturePolicy {\n    available: boolean;\n    defaultEnabled: boolean;\n    enabled: boolean;\n    overridden: boolean;\n}',
   },
   {
     name: 'CompactionId',
     declaration: 'export type CompactionId = Branded<\'CompactionId\'>;',
   },
   {
+    name: 'CompactionPolicyOverrides',
+    declaration: 'export interface CompactionPolicyOverrides {\n    automaticEnabled?: boolean;\n    agentManagementEnabled?: boolean;\n    prompts?: Partial<CompactionPromptSet>;\n}',
+  },
+  {
+    name: 'CompactionPolicyUpdateRequest',
+    declaration: 'export interface CompactionPolicyUpdateRequest {\n    expectedEventSeq: number | null;\n    overrides: CompactionPolicyOverrides;\n}',
+  },
+  {
     name: 'CompactionPreparation',
-    declaration: 'export interface CompactionPreparation {\n    request: CompactionPreparationRequest;\n    chunks: CompactionPreparationChunk[];\n    calls: CompactionPreparationCall[];\n    summary: ContentBlock[];\n}',
+    declaration: 'export interface CompactionPreparation {\n    request: CompactionPreparationRequest;\n    plan?: CompactionPreparationPlan;\n    chunks: CompactionPreparationChunk[];\n    calls: CompactionPreparationCall[];\n    summary: ContentBlock[];\n}',
   },
   {
     name: 'CompactionPreparationAttempt',
@@ -2970,11 +3006,15 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CompactionPreparationPlan',
-    declaration: 'export interface CompactionPreparationPlan {\n    strategy: \'direct\' | \'map-reduce\';\n    provider: string;\n    model: string;\n    contextWindow: number;\n    modelMaxOutputTokens?: number;\n    desiredOutputTokens: number;\n    outputTokenCap: number;\n    directInputTokens: number;\n    inputTokenBudget: number;\n}',
+    declaration: 'export interface CompactionPreparationPlan {\n    strategy: \'direct\' | \'map-reduce\';\n    provider: string;\n    model: string;\n    contextWindow: number;\n    modelMaxOutputTokens?: number;\n    desiredOutputTokens: number;\n    outputTokenCap: number;\n    directInputTokens: number;\n    inputTokenBudget: number;\n    prompts?: CompactionPreparationPrompts;\n    promptPolicySeq?: number | null;\n}',
   },
   {
     name: 'CompactionPreparationProgress',
     declaration: 'export type CompactionPreparationProgress = {\n    kind: \'planned\';\n    plan: CompactionPreparationPlan;\n    chunks: CompactionPreparationChunk[];\n} | {\n    kind: \'attempt\';\n    attempt: CompactionPreparationAttempt;\n} | {\n    kind: \'call\';\n    call: CompactionPreparationCall;\n};',
+  },
+  {
+    name: 'CompactionPreparationPrompts',
+    declaration: 'export interface CompactionPreparationPrompts {\n    rangeDirect: string;\n    rangeMap: string;\n    rangeReduce: string;\n    checkpointPreamble: string;\n}',
   },
   {
     name: 'CompactionPreparationRequest',
@@ -2985,8 +3025,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type CompactionPreparationStage = \'direct\' | \'map\' | \'reduce\';',
   },
   {
+    name: 'CompactionPromptKey',
+    declaration: 'export type CompactionPromptKey = keyof CompactionPromptSet;',
+  },
+  {
+    name: 'CompactionPromptSet',
+    declaration: 'export interface CompactionPromptSet {\n    automatic: string;\n    rangeDirect: string;\n    rangeMap: string;\n    rangeReduce: string;\n    checkpointPreamble: string;\n    agentManagement: string;\n}',
+  },
+  {
     name: 'CompactionResult',
     declaration: 'export interface CompactionResult {\n    compactionId: CompactionId;\n    sourceCommandId?: CommandId;\n    startSeq: number;\n    summarySeq: number;\n    endSeq: number;\n    summary: ContentBlock[];\n    shadowedRange: {\n        start: number;\n        end: number;\n    };\n    shadowedSeqs: number[];\n    shadowedTokenCount: number;\n}',
+  },
+  {
+    name: 'CompactionSessionPolicy',
+    declaration: 'export interface CompactionSessionPolicy {\n    eventSeq: number | null;\n    maxPromptChars: number;\n    overrides: CompactionPolicyOverrides;\n    automatic: CompactionFeaturePolicy;\n    agentManagement: CompactionFeaturePolicy;\n    prompts: {\n        defaults: CompactionPromptSet;\n        effective: CompactionPromptSet;\n        overridden: CompactionPromptKey[];\n    };\n    agentManagementNeeded: boolean;\n}',
   },
   {
     name: 'CompactionTrigger',
@@ -3007,6 +3059,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ContentBlockType',
     declaration: 'export type ContentBlockType = keyof ContentBlockMap;',
+  },
+  {
+    name: 'ContextCompactionPolicyUpdateRequest',
+    declaration: 'export type ContextCompactionPolicyUpdateRequest = CompactionPolicyUpdateRequest;',
   },
   {
     name: 'ContextFormed',
@@ -3086,7 +3142,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ContextSnapshot',
-    declaration: 'export interface ContextSnapshot {\n    readonly sessionId: SessionId;\n    readonly logRevision: number;\n    readonly replaceGeneration: number;\n    readonly generationSeq: number | null;\n    readonly tailSeq: number | null;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n    readonly route?: {\n        readonly provider: string;\n        readonly model: string;\n    };\n    readonly unitCount: number;\n    readonly unitOffset: number;\n    readonly hasEarlierUnits: boolean;\n    readonly units: readonly ContextUnit[];\n    readonly preparations: readonly ContextPreparation[];\n}',
+    declaration: 'export interface ContextSnapshot {\n    readonly sessionId: SessionId;\n    readonly logRevision: number;\n    readonly replaceGeneration: number;\n    readonly generationSeq: number | null;\n    readonly tailSeq: number | null;\n    readonly totalTokens: number;\n    readonly surfaceTokens: number;\n    readonly route?: {\n        readonly provider: string;\n        readonly model: string;\n    };\n    readonly unitCount: number;\n    readonly unitOffset: number;\n    readonly hasEarlierUnits: boolean;\n    readonly units: readonly ContextUnit[];\n    readonly preparations: readonly ContextPreparation[];\n    readonly compactionPolicy: CompactionSessionPolicy;\n}',
   },
   {
     name: 'ContextSnapshotSection',

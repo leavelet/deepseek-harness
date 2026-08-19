@@ -4,6 +4,9 @@ import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionFace, SessionId } from '@deepseek-ai/dsh-client-runtime/client'
 import type {
   ContextPrepareRequest,
+  ContextCompactionPolicyOverrides,
+  ContextCompactionPolicy,
+  ContextCompactionPolicyUpdateRequest,
   ContextHistoryReadRequest,
   ContextHistoryEntry,
   ContextHistoryReadResult,
@@ -45,6 +48,11 @@ export interface SessionContextRemote {
     },
     signal?: AbortSignal,
   ) => Promise<RemoteResult<ContextRewriteResult>>
+  updateCompactionPolicy: (
+    sessionId: SessionId,
+    request: ContextCompactionPolicyUpdateRequest,
+    signal?: AbortSignal,
+  ) => Promise<RemoteResult<ContextCompactionPolicy>>
   prepare: (
     sessionId: SessionId,
     request: ContextPrepareRequest,
@@ -88,6 +96,7 @@ export interface ContextControllerView {
   detailLoading: ReadonlySet<ContextUnitId>
   loadingEarlier: boolean
   rewriteUnitId: ContextUnitId | null
+  policyUpdating: boolean
   preparationOperation: 'prepare' | 'edit' | 'discard' | 'commit' | null
   histories: ReadonlyMap<ContextHistoryReadRequest['checkpointId'], ContextHistoryReadResult>
   historyLoading: ReadonlySet<ContextHistoryReadRequest['checkpointId']>
@@ -116,6 +125,7 @@ const INITIAL_VIEW: ContextControllerView = Object.freeze({
   detailLoading: EMPTY_LOADING,
   loadingEarlier: false,
   rewriteUnitId: null,
+  policyUpdating: false,
   preparationOperation: null,
   histories: EMPTY_HISTORIES,
   historyLoading: EMPTY_HISTORY_LOADING,
@@ -180,6 +190,8 @@ export class SessionContextController implements HostObservable<ContextControlle
   private readonly detailAborts = new Map<ContextUnitId, AbortController>()
   private rewritePromise: Promise<ContextActionResult<ContextRewriteResult>> | null = null
   private rewriteAbort: AbortController | undefined
+  private policyPromise: Promise<ContextActionResult<ContextCompactionPolicy>> | null = null
+  private policyAbort: AbortController | undefined
   private preparationPromise: Promise<unknown> | null = null
   private preparationAbort: AbortController | undefined
   private readonly historyAborts = new Map<ContextHistoryReadRequest['checkpointId'], AbortController>()
@@ -365,6 +377,55 @@ export class SessionContextController implements HostObservable<ContextControlle
   }
 
   /**
+   * Durably replace automatic behavior and prompt overrides against the loaded policy event.
+   * @param overrides - complete explicit Session override snapshot.
+   * @returns committed effective policy or a settled transport or validation failure.
+   */
+  updateCompactionPolicy(
+    overrides: ContextCompactionPolicyOverrides,
+  ): Promise<ContextActionResult<ContextCompactionPolicy>> {
+    if (this.policyPromise !== null) return this.policyPromise
+    const context = this.view.context
+    if (context === null) {
+      return Promise.resolve(remoteFailure({ code: 'context-stale', message: 'Current context is unavailable' }))
+    }
+    const abort = new AbortController()
+    this.policyAbort = abort
+    this.publish({ ...this.view, policyUpdating: true, error: null })
+    const pending = (async (): Promise<ContextActionResult<ContextCompactionPolicy>> => {
+      try {
+        const carried = await this.remote.updateCompactionPolicy(this.sessionId, {
+          expectedEventSeq: context.compactionPolicy.eventSeq,
+          overrides,
+        }, abort.signal)
+        if (!carried.ok) {
+          const failed = remoteFailure(carried.error)
+          this.publish({ ...this.view, error: failed.error.message })
+          return failed
+        }
+        const latest = this.view.context
+        if (latest !== null) {
+          this.publish({
+            ...this.view,
+            context: { ...latest, compactionPolicy: carried.value },
+            error: null,
+          })
+        }
+        return { ok: true, value: carried.value }
+      } catch (error) {
+        const failed = thrownFailure(error)
+        if (!abort.signal.aborted && !this.disposed) this.publish({ ...this.view, error: failed.error.message })
+        return failed
+      }
+    })().finally(() => {
+      this.policyAbort = undefined
+      this.publish({ ...this.view, policyUpdating: false })
+    })
+    this.policyPromise = pending
+    return pending.finally(() => { this.policyPromise = null })
+  }
+
+  /**
    * Prepare one contiguous current-unit range for review.
    * @param request - current range endpoints and optional preservation brief.
    * @returns the durable preparation or a settled carrier or operation failure.
@@ -522,6 +583,7 @@ export class SessionContextController implements HostObservable<ContextControlle
     this.refreshAbort?.abort()
     this.loadEarlierAbort?.abort()
     this.rewriteAbort?.abort()
+    this.policyAbort?.abort()
     this.preparationAbort?.abort()
     for (const abort of this.detailAborts.values()) abort.abort()
     for (const abort of this.historyAborts.values()) abort.abort()

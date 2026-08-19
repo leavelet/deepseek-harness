@@ -41,21 +41,23 @@ Compaction and rewrite never delete the append-only log or roll back files, proc
 Use history_read or history_search with a checkpoint_id to recover exact shadowed originals. Returned tool results become ordinary new context, so recall only what the task needs.
 ```
 
+It also registers a dynamic runtime-context entry. The entry is empty unless the resolved Session policy enables Agent management and compaction-basic marks pressure as needing action; while present, it uses the exact editable `agentManagement` prompt from that policy. Runtime-context logging preserves the model-visible reminder and its later clearing snapshot.
+
 ## Model Experience
 
 ### Tool schemas and guidance
 
 #### What the model sees
 
-The model receives the eight schemas in the generated [tool catalog](../../../docs/tool-catalog.md#deepseek-aidsh-tool-session-context) plus the stable guidance quoted above while this plugin is in its Agent composition.
+The model receives the eight schemas in the generated [tool catalog](../../../docs/tool-catalog.md#deepseek-aidsh-tool-session-context) plus the stable guidance quoted above while this plugin is in its Agent composition. The pressure reminder appears only while the resolved policy reports Agent management is needed.
 
 #### Token effect
 
-The schemas and guidance add a fixed request-prefix cost. `maxUnits`, history bytes, search bytes, and result count bound data-dependent tool results.
+The schemas and stable guidance add a fixed request-prefix cost. The dynamic reminder adds tokens only while pressure needs Agent action. `maxUnits`, history bytes, search bytes, and result count bound data-dependent tool results.
 
 #### KV Cache effect
 
-The schema and guidance prefix is stable while the plugin configuration and tool set are unchanged. Adding, removing, or reconfiguring the plugin can invalidate reuse from the first changed schema or prompt token.
+The schema and stable guidance prefix is stable while the plugin configuration and tool set are unchanged. The runtime-context entry is byte-stable while its prompt and needed state are unchanged; entering or leaving that state invalidates reuse from the changed context snapshot.
 
 ### Inspection and recall results
 

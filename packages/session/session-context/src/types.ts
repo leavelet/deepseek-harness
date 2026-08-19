@@ -5,9 +5,12 @@ import type { ContextRunId } from '@deepseek-ai/dsh-agent/brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   CompactionId,
+  CompactionPolicyOverrides,
+  CompactionPolicyUpdateRequest,
   CompactionPreparationId,
   CompactionPreparationPlan,
   CompactionResult,
+  CompactionSessionPolicy,
 } from '@deepseek-ai/dsh-compaction/types'
 import type { ContextRewriteId, ContextUnitId } from './brand.ts'
 import type { ContextHistoryCursor } from './brand.ts'
@@ -70,7 +73,15 @@ export interface ContextSnapshot {
   readonly hasEarlierUnits: boolean
   readonly units: readonly ContextUnit[]
   readonly preparations: readonly ContextPreparation[]
+  readonly compactionPolicy: CompactionSessionPolicy
 }
+
+/** Session compaction-policy replacement submitted from the Context UI. */
+export type ContextCompactionPolicyUpdateRequest = CompactionPolicyUpdateRequest
+/** Complete explicit override state edited by the Context UI. */
+export type ContextCompactionPolicyOverrides = CompactionPolicyOverrides
+/** Effective compaction policy returned by Session Context inspection and updates. */
+export type ContextCompactionPolicy = CompactionSessionPolicy
 
 /** Tail-first page request over the current stable unit list. */
 export interface ContextInspectRequest {

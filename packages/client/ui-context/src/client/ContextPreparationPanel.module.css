@@ -30,6 +30,51 @@
   line-height: 1.55;
 }
 
+.promptSnapshot {
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 9px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.promptSnapshot summary {
+  padding: 10px 12px;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.promptSnapshotBody {
+  display: grid;
+  gap: 10px;
+  padding: 0 12px 12px;
+}
+
+.promptSnapshotBody label,
+.promptSnapshotBody span {
+  display: block;
+}
+
+.promptSnapshotBody span {
+  margin-bottom: 5px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.promptSnapshotBody textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 120px;
+  padding: 9px 10px;
+  resize: vertical;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-font-mono);
+  font-size: 11px;
+  line-height: 17px;
+}
+
 .briefLabel textarea {
   min-height: 100px;
   padding: 10px;

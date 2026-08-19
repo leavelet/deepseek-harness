@@ -33,6 +33,14 @@ const RESULT: CompactionResult = {
 }
 
 class LoaderCompactionEngine extends CompactionEngine {
+  override readPolicy(): never {
+    throw new Error('not used by loader composition')
+  }
+
+  override updatePolicy(): Promise<never> {
+    return Promise.reject(new Error('not used by loader composition'))
+  }
+
   override compactIfNeeded(
     _agent: CompactionAgentContext,
     _trigger: CompactionTrigger,

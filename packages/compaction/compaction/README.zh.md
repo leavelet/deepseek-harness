@@ -8,7 +8,7 @@
 
 | 包 | 职责 |
 |---|---|
-| `@deepseek-ai/dsh-compaction`（本包） | Service Definition：抽象服务 + `compaction/*` 事件 + `CompactionResult` + 关联检查点源构造函数 + 工具配对边界 helper |
+| `@deepseek-ai/dsh-compaction`（本包） | Service Definition：抽象服务 + Session 策略与提示词类型 + `compaction/*` 事件 + `CompactionResult` + 关联检查点源构造函数 + 工具配对边界 helper |
 | `@deepseek-ai/dsh-compaction-basic` | Service Provider：`ctx.tokenMeter` 压力 + token 预算保留 + `llm.stream()` 摘要 |
 | `@deepseek-ai/dsh-command-compact` | Consumer：面向人类的 `/compact` 命令，基于 `ctx.compaction.compactNow()` 实现 |
 
@@ -16,11 +16,13 @@
 
 ## 服务 API（`ctx.compaction`）
 
-五个操作都是**抽象方法**：触发策略、保留、事件顺序、摘要与可评审范围 preparation 均属于后端。可复用的请求测量是独立服务 [`ctx.tokenMeter`](../../llm/token-meter/README.md)，而非本 Service Definition 的一部分。
+七个操作都是**抽象方法**：触发策略、保留、Session 覆盖、事件顺序、摘要与可评审范围 preparation 均属于后端。可复用的请求测量是独立服务 [`ctx.tokenMeter`](../../llm/token-meter/README.md)，而非本 Service Definition 的一部分。
 
 | 成员 | 语义 |
 |---|---|
 | `compactIfNeeded(agent, trigger, signal)` | 根据 `trigger: 'pressure' \| 'context-overflow'` 判断是否需要自动压缩。压力触发可应用后端的阈值与保留尾部策略；已确认溢出可强制进行有效的平衡缩减。返回 `CompactionResult`，无安全范围时则返回 `null`。后端摘要请求是直接的 `ctx.llm.stream()` 调用（不是 agent loop（智能体循环）步骤），因此每次调用都可在 `llm/stream` 处拦截。 |
+| `readPolicy(agent)` | 返回部署可用性与默认值、最新的仅追加 Session 覆盖、有效的自动与 Agent 管理开关、准确提示词值，以及当前是否需要运行时 Agent 指导。 |
+| `updatePolicy(agent, request, signal)` | 针对最新 `compaction/policy` seq 对完整 Session 覆盖快照执行 compare-and-set，追加并 flush 替换事件，再返回已提交的有效策略。即使 Session 请求启用，部署已禁用的行为仍不可用。 |
 | `compactNow(agent, signal)` | 即使未达到自动压力，也显式压缩一段有效、平衡的较早范围。该操作会在让出控制权前同步预留空闲轮次接纳；没有有效范围时不写入任何内容；在摘要前记录独立的 `compaction/* { turn: null }` 尝试；释放预留前等待其持久性检查点。预期操作失败使用 `ManualCompactionError`；取消会原样重新抛出 abort 原因。 |
 | `compactRegion(start, end, agent, signal?)` | 强制将表层节点 `[start, end]`（包含两端 seq）从 `agent.session` 摘要为单个替换节点，其源由 `compactCheckpointSource(compactionId)` 创建。如果压缩已在进行、`start`／`end` 不是表层节点，或 `start` 在表层上位于 `end` 之后，则**抛出异常**。该范围是表层位置范围，不是数值 seq 区间：在之前的 replace 将新生成的高 seq 摘要节点放到已遮蔽范围的位置之后，表层顺序不再跟随 seq 顺序。 |
 | `prepareRegion(request, agent, signal, onProgress)` | 针对已记录的准确范围生成按容量推导的 direct 或 map/reduce 计划、确定性分片、持久调用尝试与完成事实及摘要，但不修改表层。评审开始前，调用方会持久记录每项 progress。 |
@@ -66,11 +68,11 @@
 
 ## 事件
 
-`compaction/*` 事件通过 declaration merging 扩展 `SessionEventMap`（可合并扩展）：它们是会话事件，不是 cordis `Events`，全部生命周期或 preparation 记录都仅存在于日志（不含 `surfaceOp`）。Preparation 记录包括请求、容量计划、调用尝试、已完成调用、ready 摘要、评审编辑、失败与丢弃；`preparationId` 会关联之后的标准 bracket。各事件 payload 与语义见生成的[持久化日志事件目录](../../../docs/persistence-catalog.md)。
+`compaction/*` 事件通过 declaration merging 扩展 `SessionEventMap`（可合并扩展）：它们是会话事件，不是 cordis `Events`，全部生命周期、preparation 或策略记录都仅存在于日志（不含 `surfaceOp`）。Preparation 记录包括请求、容量计划、调用尝试、已完成调用、ready 摘要、评审编辑、失败与丢弃；`preparationId` 会关联之后的标准 bracket。`compaction/policy` 是后写覆盖的完整 Session 覆盖快照。各事件 payload 与语义见生成的[持久化日志事件目录](../../../docs/persistence-catalog.md)。
 
 ## 实现后端
 
-继承 `CompactionEngine`、实现五项操作，再把子类作为插件加载。每个成功后端都使用 `compactCheckpointSource(compactionId, sourceCommandId?)` 创建替换 user 消息的源；必填的 `compactionId` 将检查点与对应 `compaction/*` 事务关联，而 `isCompactCheckpointSource()` 可在持久化或克隆后识别该标记，无需依赖后端身份。基于模板或模型的实现可以放在同级包中，不需更改调用方或共享 token meter。
+继承 `CompactionEngine`、实现七项操作，再把子类作为插件加载。每个成功后端都使用 `compactCheckpointSource(compactionId, sourceCommandId?)` 创建替换 user 消息的源；必填的 `compactionId` 将检查点与对应 `compaction/*` 事务关联，而 `isCompactCheckpointSource()` 可在持久化或克隆后识别该标记，无需依赖后端身份。基于模板或模型的实现可以放在同级包中，不需更改调用方或共享 token meter。
 
 ## 在 host 程序之外识别检查点（`./checkpoint`）
 

@@ -1,0 +1,30 @@
+- dialog "Context management policy":
+  - heading "Context management policy" [level=2]
+  - button "Close context policy":
+    - img
+  - paragraph: Control automatic behavior for this Session and inspect or override the exact compaction prompts sent to models.
+  - strong: Automatic compaction
+  - text: Deployment default
+  - paragraph: Compact automatically at the routed model pressure threshold. Manual compaction remains available when disabled.
+  - button "Automatic compaction" [pressed]
+  - strong: Agent context management
+  - text: Deployment default
+  - paragraph: Inject guidance only when pressure reaches the threshold and automatic compaction has not restored safe headroom.
+  - button "Agent context management" [pressed]
+  - navigation "Compaction prompts":
+    - button "Automatic compaction"
+    - button "Direct range"
+    - button "Range map"
+    - button "Range reduce"
+    - button "Checkpoint preamble"
+    - button "Agent management guidance" [pressed]
+  - heading "Agent management guidance" [level=3]
+  - paragraph: Runtime context shown to the Agent only when automatic handling has not restored safe pressure.
+  - text: Deployment default
+  - textbox: "Automatic context compaction has not restored safe request pressure. Manage this Session context before continuing substantial work: inspect the current Context, compact older process-heavy ranges with the available context preparation and commit tools, preserve durable decisions, artifacts, constraints, and open work, and keep recent user instructions verbatim. Manual context changes do not roll back files, processes, or other external effects."
+  - text: 449 / 32768 characters
+  - button "Reset this prompt" [disabled]
+  - paragraph: Saving does not cancel a compaction already in progress. The new policy applies to the next trigger, while an existing preparation keeps its durably captured prompt snapshot.
+  - button "Reset all defaults"
+  - button "Cancel"
+  - button "Save policy" [disabled]

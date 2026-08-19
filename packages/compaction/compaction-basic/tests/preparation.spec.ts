@@ -188,6 +188,99 @@ describe('reviewed range preparation', () => {
     })
   })
 
+  it('uses deployment preparation policy without a conversation route and commits inside the current turn', async () => {
+    const { engine, agent } = harness(20)
+    const owner = { ...agent, options: {} } as Agent
+    const prepared = await engine.prepareRegion(
+      request(owner),
+      owner,
+      new AbortController().signal,
+      () => Promise.resolve(),
+    )
+    owner.session.append('turn/start', { turn: 1 })
+
+    const result = await engine.commitPrepared(
+      prepared,
+      [{ type: 'text', text: 'current-turn summary' }],
+      'generated',
+      'current-turn',
+      owner,
+      new AbortController().signal,
+    )
+    expect(result.shadowedSeqs).toEqual(prepared.request.shadowedSeqs)
+  })
+
+  it('classifies idle prepared-commit admission refusal as busy', async () => {
+    const { engine, agent } = harness(20)
+    const prepared = await engine.prepareRegion(
+      request(agent),
+      agent,
+      new AbortController().signal,
+      () => Promise.resolve(),
+    )
+    const blocked = {
+      ...agent,
+      runMaintenance: () => { throw new Error('active') },
+    } as Agent
+
+    let error: unknown
+    try {
+      engine.commitPrepared(
+        prepared,
+        [{ type: 'text', text: 'blocked summary' }],
+        'generated',
+        'idle',
+        blocked,
+        new AbortController().signal,
+      )
+    } catch (caught: unknown) {
+      error = caught
+    }
+    expect(error).toMatchObject({ code: 'busy' })
+  })
+
+  it('captures Session prompt overrides in the durable plan and committed summary', async () => {
+    const { engine, agent } = harness(20)
+    engine.contextWindow = 1_000_000
+    engine.modelMaxOutputTokens = 256_000
+    const rangeDirect = 'Custom direct instruction\n{{document}}\nBrief: {{preservation_brief}}'
+    const checkpointPreamble = 'Custom checkpoint preamble'
+    const policy = await engine.updatePolicy(agent, {
+      expectedEventSeq: null,
+      overrides: { prompts: { rangeDirect, checkpointPreamble } },
+    }, new AbortController().signal)
+
+    const prepared = await engine.prepareRegion(
+      request(agent),
+      agent,
+      new AbortController().signal,
+      () => Promise.resolve(),
+    )
+    expect(prepared.plan).toMatchObject({
+      promptPolicySeq: policy.eventSeq,
+      prompts: { rangeDirect, checkpointPreamble },
+    })
+    expect(engine.inputs[0]).toMatchObject({
+      kind: 'range',
+      stage: 'direct',
+      promptTemplate: rangeDirect,
+      checkpointPreamble,
+    })
+
+    await engine.commitPrepared(
+      prepared,
+      [{ type: 'text', text: 'reviewed custom summary' }],
+      'human',
+      'idle',
+      agent,
+      new AbortController().signal,
+    )
+    const summary = [...agent.session.readLog().reverseValuesOf(['compaction/summary'])][0]
+    expect(summary?.data.prompt).toBe(rangeDirect)
+    const checkpoint = agent.session.deriveMessages()[0]?.content[0]
+    expect(checkpoint?.type === 'text' ? checkpoint.text : '').toContain(checkpointPreamble)
+  })
+
   it('rejects changed selected membership before opening a compaction bracket', async () => {
     const { engine, agent } = harness()
     const prepared = await engine.prepareRegion(

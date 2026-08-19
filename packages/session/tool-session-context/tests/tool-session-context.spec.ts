@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CallId } from '@deepseek-ai/dsh-llm'
 import { ContextUnitId } from '@deepseek-ai/dsh-session-context'
-import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import SystemPrompt, { renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as plugin from '../src/index.ts'
 
@@ -11,6 +11,24 @@ function setup() {
   const ctx = new Context()
   void new SystemPrompt(ctx, {})
   void new ToolRuntime(ctx)
+  let managementNeeded = false
+  ctx.provide('compactions', {
+    resolve: () => ({
+      readPolicy: () => ({
+        eventSeq: null,
+        maxPromptChars: 32_768,
+        overrides: {},
+        automatic: { available: true, defaultEnabled: true, enabled: false, overridden: true },
+        agentManagement: { available: true, defaultEnabled: true, enabled: true, overridden: false },
+        prompts: {
+          defaults: promptSet('default'),
+          effective: promptSet('effective'),
+          overridden: [],
+        },
+        agentManagementNeeded: managementNeeded,
+      }),
+    }),
+  } as never)
   const allUnits = Array.from({ length: 4 }, (_, index) => ({
     id: ContextUnitId(`unit-${index}`),
     startSeq: index,
@@ -70,7 +88,25 @@ function setup() {
     arguments: args,
     agent,
   })
-  return { ctx, inspect, commitPreparationInTurn, agent, call }
+  return {
+    ctx,
+    inspect,
+    commitPreparationInTurn,
+    agent,
+    call,
+    setManagementNeeded: (value: boolean) => { managementNeeded = value },
+  }
+}
+
+function promptSet(prefix: string) {
+  return {
+    automatic: `${prefix} automatic`,
+    rangeDirect: `${prefix} direct`,
+    rangeMap: `${prefix} map`,
+    rangeReduce: `${prefix} reduce`,
+    checkpointPreamble: `${prefix} preamble`,
+    agentManagement: `${prefix} agent guidance`,
+  }
 }
 
 describe('Session Context model tools', () => {
@@ -113,5 +149,17 @@ describe('Session Context model tools', () => {
       { preparationId: 'prepared-1' },
       expect.any(AbortSignal),
     )
+  })
+
+  it('injects Agent context-management guidance only while the provider marks it needed', async () => {
+    const { ctx, agent, setManagementNeeded } = setup()
+    expect(renderContextSnapshot(await ctx.systemPrompt.assemble({ scope: agent }))).toBe('')
+
+    setManagementNeeded(true)
+    expect(renderContextSnapshot(await ctx.systemPrompt.assemble({ scope: agent })))
+      .toContain('effective agent guidance')
+
+    setManagementNeeded(false)
+    expect(renderContextSnapshot(await ctx.systemPrompt.assemble({ scope: agent }))).toBe('')
   })
 })

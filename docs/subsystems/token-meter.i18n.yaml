@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/token-meter.md
-token-meter.md: 25a7a46b5567448c19dd18351b370f8458e14abd
-token-meter.zh.md: dab1d055ab19bed416037141804d6343468d082b
+token-meter.md: c41020c7fb0a4596b0924100b073aa7237139552
+token-meter.zh.md: 1433ce0b3d9d28725d6b80efd8b1f9f7af551d2d

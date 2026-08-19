@@ -18,12 +18,82 @@
 | `compaction/preparation/planned`、`attempted` | 按容量推导的 direct 或 map/reduce 策略、初始分片，以及流开始前的一份准确提供方调用 envelope。 |
 | `compaction/preparation/call` | 一次完成的 direct、map 或 reduce 提供方调用，包括摘要、路由、用量和来源分片索引。 |
 | `compaction/preparation/ready`、`edited`、`failed`、`discarded` | 生成的分片计划与摘要、最新评审编辑、终态 preparation 失败或评审丢弃。 |
+| `compaction/policy` | 后写覆盖的完整 Session 覆盖，包含自动与 Agent 管理开关及单项提示词值。 |
 
 锁括住**整个**操作：先追加 `compaction/start`，然后执行摘要生成、写入 `compaction/summary` 记录与 `user/message` 替换，最后才追加 `compaction/end`。最后释放锁意味着操作中途崩溃会表现为可检测的遗留锁（有 `compaction/start` 而无匹配的 `compaction/end`），而非一个虚假声称压缩已完成的 `compaction/end`。
 
 这些标记表示锁的时间点，而不是排他的容器。摘要等待期间，不相关的空闲注入可以出现在独立的手动 start 与 end 之间。手动路径只重新验证所选位置 span，因此替换检查点之后仍保留该注入上下文。活动的未匹配 start 会阻塞所有入口点；较新 `session/end-seed` 之前的未匹配 start 是先前生命周期留下的陈旧证据，会被忽略。
 
 这些变体在 `declare module '@deepseek-ai/dsh-session/types'` 块内合并，因此——与其他子系统页面上的顶层类型不同——它们不以漂移检查的 ` ```ts type-equiv ` 块粘贴（`verify-type-equiv` 提取器只按名称匹配顶层声明）。上方的载荷表即为目录条目；权威字段请循源码链接查看。
+
+## Session 策略与提示词
+
+```ts type-equiv
+/** User-editable prompt set resolved for one Session compaction operation. */
+interface CompactionPromptSet {
+  /** Final user instruction appended after the replayed prefix for automatic and `/compact` summaries. */
+  automatic: string
+  /** Position-local template for a reviewed range that fits one request. */
+  rangeDirect: string
+  /** Position-local template for one capacity-bounded selected-context fragment. */
+  rangeMap: string
+  /** Position-local template for merging partial summaries. */
+  rangeReduce: string
+  /** Model-visible preamble placed before the committed `<compacted-summary>` block. */
+  checkpointPreamble: string
+  /** Runtime-context reminder used only when Agent-assisted management is enabled and pressure requires action. */
+  agentManagement: string
+}
+```
+
+```ts type-equiv
+/** Complete Session-owned override snapshot; absent fields inherit deployment defaults. */
+interface CompactionPolicyOverrides {
+  automaticEnabled?: boolean
+  agentManagementEnabled?: boolean
+  prompts?: Partial<CompactionPromptSet>
+}
+```
+
+```ts type-equiv
+/** Effective availability and value of one independently controlled behavior. */
+interface CompactionFeaturePolicy {
+  available: boolean
+  defaultEnabled: boolean
+  enabled: boolean
+  overridden: boolean
+}
+```
+
+```ts type-equiv
+/** Effective Session compaction policy returned to trusted Host consumers. */
+interface CompactionSessionPolicy {
+  eventSeq: number | null
+  /** Host-enforced per-prompt character bound for editors. */
+  maxPromptChars: number
+  /** Exact durable override snapshot, detached for compare-and-set editing. */
+  overrides: CompactionPolicyOverrides
+  automatic: CompactionFeaturePolicy
+  agentManagement: CompactionFeaturePolicy
+  prompts: {
+    defaults: CompactionPromptSet
+    effective: CompactionPromptSet
+    overridden: CompactionPromptKey[]
+  }
+  /** Whether the current request assembly needs the Agent-management reminder. */
+  agentManagementNeeded: boolean
+}
+```
+
+```ts type-equiv
+/** Compare-and-set replacement of one Session's complete override snapshot. */
+interface CompactionPolicyUpdateRequest {
+  expectedEventSeq: number | null
+  overrides: CompactionPolicyOverrides
+}
+```
+
+部署配置负责可用性与默认值；Session 覆盖可以禁用可用行为，但不能启用部署已禁用的行为。`eventSeq` 会把编辑器绑定到其加载的策略。提示词集合是准确的模型可见输入：自动调用与可评审 preparation 会在提供方工作前捕获所用值，而 Agent 指导通过已记录的运行时上下文快照路径进入模型。
 
 ## `CompactionResult`
 
@@ -63,6 +133,16 @@ interface CompactionResult {
 ## 可评审 preparation 类型
 
 ```ts type-equiv
+/** Exact reviewed-range prompts captured before provider work starts. */
+interface CompactionPreparationPrompts {
+  rangeDirect: string
+  rangeMap: string
+  rangeReduce: string
+  checkpointPreamble: string
+}
+```
+
+```ts type-equiv
 /** Stable selected-span facts recorded before range summarization starts. */
 interface CompactionPreparationRequest {
   preparationId: CompactionPreparationId
@@ -93,6 +173,10 @@ interface CompactionPreparationPlan {
   outputTokenCap: number
   directInputTokens: number
   inputTokenBudget: number
+  /** Exact templates and framing used by this preparation; absent on older records. */
+  prompts?: CompactionPreparationPrompts
+  /** Session policy event that supplied {@link prompts}; `null` means deployment defaults. */
+  promptPolicySeq?: number | null
 }
 ```
 
@@ -144,6 +228,8 @@ type CompactionPreparationCall = {
 /** Complete generated preparation ready for review or a revalidated commit. */
 interface CompactionPreparation {
   request: CompactionPreparationRequest
+  /** Capacity and prompt snapshot captured before calls; absent on older records. */
+  plan?: CompactionPreparationPlan
   chunks: CompactionPreparationChunk[]
   calls: CompactionPreparationCall[]
   summary: ContentBlock[]
@@ -161,7 +247,7 @@ Preparation 是持久评审状态，而不是 surface 变更。调用方依次�
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` 暴露自动 `compactIfNeeded`、空闲 `compactNow`、显式 `compactRegion`、只读 `prepareRegion` 与重新校验的 `commitPrepared`。`compactNow()` 在轮次之间作为 agent maintenance 运行并写入独立 `turn: null` bracket。`commitPrepared()` 接受空闲准入或调用方已经打开的轮次。每个后端都使用 `compactCheckpointSource()` 创建替换消息来源。实现会把取消转发给提供方工作。该 seam 不拥有计价 API：[`ctx.tokenMeter`](token-meter.md) 负责估算与位置范围，`dsh-compaction-basic` 负责保留、事件顺序、direct-fit 规划、map/reduce fallback 及配置。
+`CompactionEngine` 暴露策略 `readPolicy`／`updatePolicy`、自动 `compactIfNeeded`、空闲 `compactNow`、显式 `compactRegion`、只读 `prepareRegion` 与重新校验的 `commitPrepared`。`compactNow()` 在轮次之间作为 agent maintenance 运行并写入独立 `turn: null` bracket。`commitPrepared()` 接受空闲准入或调用方已经打开的轮次。每个后端都使用 `compactCheckpointSource()` 创建替换消息来源。实现会把取消转发给提供方工作。该 seam 不拥有计价 API：[`ctx.tokenMeter`](token-meter.md) 负责估算与位置范围，`dsh-compaction-basic` 负责保留、事件顺序、direct-fit 规划、map/reduce fallback 及配置。
 
 提供方会向 `ctx.compactions` 注册；`CompactionDirectory.resolve(agent)` 选择准确 Agent 作用域提供方，否则使用进程 fallback。这样 Session Context 会通过 Agent preset 挂载的提供方提交，而不是假设存在某个根实现。
 
@@ -244,6 +330,25 @@ Abstract compaction service. Implementations own trigger policy, retention, and 
 abstract compactIfNeeded( agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal, ): Promise<CompactionResult | null>
 
 /**
+ * Read deployment defaults, durable Session overrides, and the effective
+ * automatic/Agent-management policy without materializing the Session log.
+ * @param agent - Agent whose composition and Session select the policy.
+ * @returns detached effective policy and exact prompt values.
+ */
+abstract readPolicy(agent: CompactionAgentContext): CompactionSessionPolicy
+
+/**
+ * Durably replace one Session's complete policy override snapshot.
+ * Implementations compare {@link CompactionPolicyUpdateRequest.expectedEventSeq}
+ * before appending, flush before returning, and do not cancel an active compaction.
+ * @param agent - Agent whose Session owns the override.
+ * @param request - compare-and-set replacement of every explicit override.
+ * @param signal - request cancellation for validation and durability.
+ * @returns the committed effective policy.
+ */
+abstract updatePolicy( agent: CompactionAgentContext, request: CompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>
+
+/**
  * Explicitly compact useful history even below automatic pressure thresholds.
  * Implementations synchronously start an idle task before any asynchronous
  * work, select a useful range without writing on a no-op, then
@@ -315,7 +420,7 @@ abstract commitPrepared( preparation: CompactionPreparation, summary: readonly i
 
 Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:112`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:121`](../../packages/compaction/compaction/src/index.ts)
 
 <a id="ctxcompactions--compactiondirectory"></a>
 

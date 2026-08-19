@@ -480,6 +480,10 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Permit pressure-triggered Agent context-management guidance. Defaults to `true`. */
+  agentManagement?: boolean
+  /** Deployment prompt defaults; omitted fields retain the shipped prompt. */
+  prompts?: Partial<CompactionPromptSet>
 }
 
 /** Policy fields shared by the default policy and exact model overrides. */
@@ -519,7 +523,9 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
 }
 ```
 
-来源：[`packages/compaction/compaction-basic/src/types.ts:46`](../packages/compaction/compaction-basic/src/types.ts)
+依赖：[`CompactionPromptSet`](../packages/compaction/compaction/src/index.ts)
+
+来源：[`packages/compaction/compaction-basic/src/types.ts:47`](../packages/compaction/compaction-basic/src/types.ts)
 
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
 
@@ -1582,7 +1588,7 @@ export interface SessionContextConfig {
 }
 ```
 
-来源：[`packages/session/session-context/src/types.ts:18`](../packages/session/session-context/src/types.ts)
+来源：[`packages/session/session-context/src/types.ts:21`](../packages/session/session-context/src/types.ts)
 
 <a id="deepseek-aidsh-session-persistence-jsonl"></a>
 
@@ -2581,7 +2587,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-tool-session-context`
 
-需要：`tools` · `systemPrompt` · `sessionContext`
+需要：`tools` · `systemPrompt` · `sessionContext` · `compactions`
 
 ```ts config-catalog
 /** Deployment bounds for model-facing Context reads. */
@@ -2597,7 +2603,7 @@ export interface Config {
 }
 ```
 
-来源：[`packages/session/tool-session-context/src/index.ts:20`](../packages/session/tool-session-context/src/index.ts)
+来源：[`packages/session/tool-session-context/src/index.ts:21`](../packages/session/tool-session-context/src/index.ts)
 
 <a id="deepseek-aidsh-tool-session-query"></a>
 

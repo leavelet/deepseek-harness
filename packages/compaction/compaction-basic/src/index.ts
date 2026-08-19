@@ -11,7 +11,10 @@ import type {
   CompactionPreparation,
   CompactionPreparationProgress,
   CompactionPreparationRequest,
+  CompactionPolicyUpdateRequest,
+  CompactionPromptSet,
   CompactionResult,
+  CompactionSessionPolicy,
   CompactionTrigger,
 } from '@deepseek-ai/dsh-compaction'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
@@ -47,6 +50,15 @@ import type {
   ModelCompactPolicyConfig,
   ResolvedConfig,
 } from './types.ts'
+import {
+  latestPolicyEvent,
+  normalizePolicyOverrides,
+  policyOverridesEqual,
+  resolveSessionPolicy,
+} from './policy.ts'
+import {
+  preparationPrompts,
+} from './prompts.ts'
 
 export type {
   BasicCompactionConfig,
@@ -72,6 +84,12 @@ interface PreparationTarget {
   readonly model: string
   readonly contextWindow: number
   readonly maxOutputTokens?: number
+}
+
+interface CachedSessionPolicy {
+  readonly eventSeq: number | null
+  withoutManagement?: CompactionSessionPolicy
+  withManagement?: CompactionSessionPolicy
 }
 
 /** Resolve the exact provider/model durably routed for the latest request. */
@@ -107,6 +125,16 @@ const maxOverflowRetriesSchema = z.number().step(1).min(0)
 const preparationOutputRatioSchema = z.number().min(Number.MIN_VALUE).max(1)
 const preparationOutputTokensSchema = z.number().step(1).min(1)
 const preparationConcurrencySchema = z.number().step(1).min(1)
+const promptSchema = z.string()
+
+const promptsSchema = z.object({
+  automatic: promptSchema,
+  rangeDirect: promptSchema,
+  rangeMap: promptSchema,
+  rangeReduce: promptSchema,
+  checkpointPreamble: promptSchema,
+  agentManagement: promptSchema,
+})
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   provider: z.string().required(),
@@ -151,6 +179,8 @@ export class BasicCompactionEngine extends CompactionEngine {
     preparationConcurrency: preparationConcurrencySchema,
     modelPolicies: z.array(modelPolicy),
     auto: z.boolean(),
+    agentManagement: z.boolean(),
+    prompts: promptsSchema,
   })
 
   /** Resolved and validated compaction configuration. */
@@ -159,11 +189,55 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly managementNeeded = new WeakSet<Agent>()
+  private readonly policyCache = new WeakMap<Session, CachedSessionPolicy>()
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
     this.config = resolveConfig(config)
-    if (this.config.auto) this._registerAutomaticCompaction()
+    if (this.config.auto || this.config.agentManagement) this._registerAutomaticCompaction()
+  }
+
+  /** Read one Session's effective switches and editable prompts through indexed policy events. */
+  override readPolicy(agent: Agent): CompactionSessionPolicy {
+    const event = latestPolicyEvent(agent.session)
+    const eventSeq = event?.seq ?? null
+    const needed = this.managementNeeded.has(agent)
+    const cached = this.policyCache.get(agent.session)
+    if (cached?.eventSeq === eventSeq) {
+      const value = needed ? cached.withManagement : cached.withoutManagement
+      if (value !== undefined) return value
+    }
+    const value = resolveSessionPolicy(this.config, event, needed)
+    const next: CachedSessionPolicy = cached?.eventSeq === eventSeq ? cached : { eventSeq }
+    if (needed) next.withManagement = value
+    else next.withoutManagement = value
+    this.policyCache.set(agent.session, next)
+    return value
+  }
+
+  /** Durably replace one complete Session override snapshot after a revision check. */
+  override async updatePolicy(
+    agent: Agent,
+    request: CompactionPolicyUpdateRequest,
+    signal: AbortSignal,
+  ): Promise<CompactionSessionPolicy> {
+    signal.throwIfAborted()
+    const event = latestPolicyEvent(agent.session)
+    const currentSeq = event?.seq ?? null
+    if (request.expectedEventSeq !== currentSeq) {
+      throw new Error(
+        `compaction policy changed before update (expected ${String(request.expectedEventSeq)}, `
+        + `current ${String(currentSeq)})`,
+      )
+    }
+    const overrides = normalizePolicyOverrides(request.overrides)
+    if (!policyOverridesEqual(event?.data ?? {}, overrides)) {
+      agent.session.append('compaction/policy', overrides)
+      await this.ctx.sessions.flush(agent.session)
+      signal.throwIfAborted()
+    }
+    return this.readPolicy(agent)
   }
 
   /**
@@ -185,11 +259,20 @@ export class BasicCompactionEngine extends CompactionEngine {
       { agent, signal },
       next,
     ): Promise<PreStepDecision> => {
+      this.managementNeeded.delete(agent)
       if (!signal.aborted) {
+        const sessionPolicy = this.readPolicy(agent)
         try {
-          const result = await this.compactIfNeeded(agent, 'pressure', signal)
-          if (result !== null) logResult(result, 'step pressure')
+          if (sessionPolicy.automatic.enabled) {
+            const result = await this.compactIfNeeded(agent, 'pressure', signal)
+            if (result !== null) logResult(result, 'step pressure')
+          }
+          if (sessionPolicy.agentManagement.enabled
+            && await this.pressureRequiresManagement(agent, signal)) {
+            this.managementNeeded.add(agent)
+          }
         } catch (error: unknown) {
+          if (sessionPolicy.agentManagement.enabled) this.managementNeeded.add(agent)
           if (error instanceof TargetPressureConfigError) {
             if (this.warnedPressureConfigTargets.has(error.targetKey)) return next()
             this.warnedPressureConfigTargets.add(error.targetKey)
@@ -202,7 +285,10 @@ export class BasicCompactionEngine extends CompactionEngine {
     })
 
     ctx.on('agent/status', ({ agent, status }) => {
-      if (status === 'idle') this.overflowRetries.delete(agent)
+      if (status === 'idle') {
+        this.overflowRetries.delete(agent)
+        this.managementNeeded.delete(agent)
+      }
     })
 
     // A successful response starts a fresh overflow-recovery sequence even
@@ -218,6 +304,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       next,
     ) => {
       if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
+      if (!this.readPolicy(agent).automatic.enabled) return next()
       this.overflowAgents.set(agent.session, agent)
       const target = routedTarget(agent.session)
       if (target === undefined) return next()
@@ -234,7 +321,6 @@ export class BasicCompactionEngine extends CompactionEngine {
         // A model-free prune can land before later summary work fails. That
         // durable reduction is sufficient retry proof; do not discard it just
         // because the optional second phase threw. Cancellation still wins.
-        // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while recovery is awaited.
         if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
           ctx.logger.warn(
             `context-overflow compaction failed after durable surface progress: ${message}; `
@@ -244,14 +330,12 @@ export class BasicCompactionEngine extends CompactionEngine {
           return { kind: 'retry' }
         }
         ctx.logger.warn(
-          // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while recovery is awaited.
           `context-overflow compaction failed: ${message}; ${signal.aborted
             ? 'cancellation prevents retry'
             : 'preserving the original request error'}`,
         )
         return next()
       }
-      // oxlint-disable-next-line typescript/no-unnecessary-condition -- the signal can abort while compaction is awaited.
       if (signal.aborted
         || agent.session.surface.replaceGeneration <= generation) return next()
       if (result !== null) logResult(result, 'context overflow recovery')
@@ -320,6 +404,24 @@ export class BasicCompactionEngine extends CompactionEngine {
       contextWindow,
       ...model.maxOutputTokens === undefined ? {} : { maxOutputTokens: model.maxOutputTokens },
     }
+  }
+
+  /** Whether the routed request has reached the same threshold automatic pressure uses. */
+  private async pressureRequiresManagement(agent: Agent, signal: AbortSignal): Promise<boolean> {
+    const target = routedTarget(agent.session)
+    if (target === undefined) return false
+    const context = (await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)).context
+    const targetKey = `${target.provider}/${target.model}`
+    if (context === undefined) {
+      throw new TargetPressureConfigError(
+        targetKey,
+        `compaction-basic: no context capacity for ${targetKey}; `
+        + 'configure contextWindow on that adapter model',
+      )
+    }
+    const policy = resolveTargetPolicy(this.config, target)
+    const spec = resolveCompactSpec(policy, context.contextWindow)
+    return this.ctx.tokenMeter.measureTotals(agent.session).totalTokens >= spec.thresholdTokens
   }
 
   /**
@@ -424,7 +526,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     signal?: AbortSignal,
   ): Promise<CompactionResult> {
     return compactSurfaceRegion(
-      this.regionDependencies(),
+      this.regionDependencies(agent),
       agent.session,
       start,
       end,
@@ -460,7 +562,7 @@ export class BasicCompactionEngine extends CompactionEngine {
           )
           if (range === null) return null
           return await compactSurfaceRegion(
-            this.regionDependencies(),
+            this.regionDependencies(agent),
             agent.session,
             range.start,
             range.end,
@@ -503,6 +605,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     signal: AbortSignal,
     onProgress: (progress: CompactionPreparationProgress) => Promise<void>,
   ): Promise<CompactionPreparation> {
+    const sessionPolicy = this.readPolicy(agent)
     const target = conversationTarget(agent)
     const policy = target === undefined ? this.config : resolveTargetPolicy(this.config, target)
     const preparationTarget = await this.resolvePreparationTarget(policy, agent, signal)
@@ -513,6 +616,8 @@ export class BasicCompactionEngine extends CompactionEngine {
       minOutputTokens: policy.preparationMinOutputTokens,
       maxOutputTokens: policy.preparationMaxOutputTokens,
       concurrency: policy.preparationConcurrency,
+      prompts: preparationPrompts(sessionPolicy.prompts.effective),
+      promptPolicySeq: sessionPolicy.eventSeq,
       summarize: (input, maxTokens, owner, abort) => this.summarize(
         input,
         owner,
@@ -535,7 +640,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     signal.throwIfAborted()
     if (admission === 'current-turn') {
       return commitPreparedSurfaceRegion(
-        this.regionDependencies(),
+        this.regionDependencies(agent),
         preparation,
         summary,
         source,
@@ -549,7 +654,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         const operationSignal = AbortSignal.any([agentSignal, signal])
         operationSignal.throwIfAborted()
         return commitPreparedSurfaceRegion(
-          this.regionDependencies(),
+          this.regionDependencies(agent),
           preparation,
           summary,
           source,
@@ -568,10 +673,19 @@ export class BasicCompactionEngine extends CompactionEngine {
     }
   }
 
-  /** Bind the effective token meter and dynamically dispatched summarizer hook. */
-  private regionDependencies(): { meter: TokenMeter; summarize: RegionSummarize } {
+  /** Bind the effective token meter, prompt snapshot, and dynamically dispatched summarizer hook. */
+  private regionDependencies(agent: Agent): {
+    meter: TokenMeter
+    prompts: Pick<CompactionPromptSet, 'automatic' | 'checkpointPreamble'>
+    summarize: RegionSummarize
+  } {
+    const prompts = this.readPolicy(agent).prompts.effective
     return {
       meter: this.ctx.tokenMeter,
+      prompts: {
+        automatic: prompts.automatic,
+        checkpointPreamble: prompts.checkpointPreamble,
+      },
       summarize: (input, owner, abort) => this.summarize(input, owner, abort),
     }
   }

@@ -42,7 +42,7 @@ interface TokenRangeMeasurement extends TokenMeasurementTotals {
 }
 ```
 
-`measure()` returns every positional node; `measureRange(from, to)` returns only the selected half-open slice while preserving the same totals and consumed revision. `baseline.kind === 'usage'` means the latest successful provider call has the same canonical request envelope and its total is no lower than that call's full heuristic anchor. `estimated` means no reusable conservative usage anchor exists, so the service priced the complete envelope and surface with its fixed heuristic. A later successful request replaces the earlier anchor; signed `surfaceDeltaTokens` preserves growth and shrinkage relative to a matching anchor. `totalTokens` remains request-and-response pressure, while `surfaceTokens` is the surface-only heuristic total and equals the sum of every current node price.
+`measure()` returns every positional node, `measureTotals()` returns no nodes, and `measureRange(from, to)` returns only the selected half-open slice while preserving the same totals and consumed revision. `baseline.kind === 'usage'` means the latest successful provider call has the same canonical request envelope and its total is no lower than that call's full heuristic anchor. `estimated` means no reusable conservative usage anchor exists, so the service priced the complete envelope and surface with its fixed heuristic. A later successful request replaces the earlier anchor; signed `surfaceDeltaTokens` preserves growth and shrinkage relative to a matching anchor. `totalTokens` remains request-and-response pressure, while `surfaceTokens` is the surface-only heuristic total and equals the sum of every current node price.
 
 ## `TokenSurfaceNode`
 
@@ -90,6 +90,14 @@ Replay owner for one service-wide estimator and isolated per-session folds.
  * @returns a detached deeply immutable pressure and surface measurement.
  */
 measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement
+
+/**
+ * Measure current request and surface totals without copying positional nodes.
+ * @param session - session to replay through its current durable tail.
+ * @param requestHeader - optional effective request envelope replacing the latest logged header.
+ * @returns detached deeply immutable pressure and surface totals.
+ */
+measureTotals(session: Session, requestHeader?: EpochHeader): TokenMeasurementTotals
 
 /**
  * Measure full request pressure while copying only one positional surface range.

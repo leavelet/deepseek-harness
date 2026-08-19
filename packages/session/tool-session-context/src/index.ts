@@ -7,9 +7,10 @@ import type { JsonValue } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-session-context'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-compaction/directory'
 
 export const name = 'tool-session-context'
-export const inject = ['tools', 'systemPrompt', 'sessionContext']
+export const inject = ['tools', 'systemPrompt', 'sessionContext', 'compactions']
 
 const DEFAULT_MAX_UNITS = 100
 const DEFAULT_HISTORY_BYTES = 32 * 1024
@@ -54,6 +55,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   const searchBytes = config.searchBytes ?? DEFAULT_SEARCH_BYTES
   const searchResults = config.searchResults ?? DEFAULT_SEARCH_RESULTS
   ctx.systemPrompt.section({ name: 'tool:session-context', order: 114, text: GUIDANCE })
+  const boundAgent = (ctx as Context & { agent?: Agent }).agent
+  ctx.systemPrompt.context({
+    name: 'context:agent-management',
+    order: 115,
+    text: ({ scope }) => {
+      const agent = boundAgent ?? scope as Agent | undefined
+      if (agent === undefined) return ''
+      const policy = ctx.compactions.resolve(agent).readPolicy(agent)
+      return policy.agentManagementNeeded ? policy.prompts.effective.agentManagement : ''
+    },
+  })
 
   ctx.tools.register(defineTool({
     name: 'context_inspect',

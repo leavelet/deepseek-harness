@@ -41,10 +41,30 @@ interface ContextSnapshot {
   readonly hasEarlierUnits: boolean
   readonly units: readonly ContextUnit[]
   readonly preparations: readonly ContextPreparation[]
+  readonly compactionPolicy: CompactionSessionPolicy
 }
 ```
 
 单元遵循当前表层顺序，并且只在工具平衡切点结束。`unitOffset` 是该快照中第一个返回单元的稳定位置；只有代际身份与区间邻接关系仍然匹配时，较早页才能前插。
+
+## 压缩策略投影
+
+```ts type-equiv
+/** Session compaction-policy replacement submitted from the Context UI. */
+type ContextCompactionPolicyUpdateRequest = CompactionPolicyUpdateRequest
+```
+
+```ts type-equiv
+/** Complete explicit override state edited by the Context UI. */
+type ContextCompactionPolicyOverrides = CompactionPolicyOverrides
+```
+
+```ts type-equiv
+/** Effective compaction policy returned by Session Context inspection and updates. */
+type ContextCompactionPolicy = CompactionSessionPolicy
+```
+
+这些 alias 让 Client 安全的 Remote 词汇留在 Session Context 中，同时由压缩能力继续负责策略语义与校验。快照携带当前 Agent 组合使用的有效策略；更新会通过 compare-and-set revision 检查替换完整显式覆盖状态。
 
 ## 可评审 preparation
 
@@ -176,6 +196,15 @@ Current model-context inspection and rewrite service.
 @Remote('inspect') async inspect( agent: Agent, request: ContextInspectRequest, signal: AbortSignal, ): Promise<ContextSnapshot>
 
 /**
+ * Durably replace Session compaction switches and prompt overrides.
+ * @param agent - live Agent whose Session owns the policy.
+ * @param request - complete override snapshot and expected policy event.
+ * @param signal - cancellation for validation and persistence.
+ * @returns committed effective policy.
+ */
+@Remote('updateCompactionPolicy') updateCompactionPolicy( agent: Agent, request: ContextCompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>
+
+/**
  * Return the complete model messages represented by one currently visible unit.
  * @param agent - live Agent whose current context owns the unit.
  * @param unitId - stable identity from a current inspection result.
@@ -267,7 +296,7 @@ commitPreparationInTurn( agent: Agent, request: ContextPreparationRef, signal: A
 @Remote('historySearch') historySearch( agent: Agent, request: ContextHistorySearchRequest, signal: AbortSignal, ): Promise<ContextHistorySearchResult>
 ```
 
-Types: [Agent](core.md) · [CompactionResult](compaction.md)
+Types: [Agent](core.md) · [CompactionResult](compaction.md) · [CompactionSessionPolicy](compaction.md)
 
-Source: [`packages/session/session-context/src/index.ts:107`](../../packages/session/session-context/src/index.ts)
+Source: [`packages/session/session-context/src/index.ts:109`](../../packages/session/session-context/src/index.ts)
 <!-- END GENERATED cordis-surface -->

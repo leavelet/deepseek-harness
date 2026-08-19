@@ -8,6 +8,29 @@ import type { SessionContextRemote } from '../src/client/controller.ts'
 
 const SID = 'context-controller' as SessionId
 
+function prompts(prefix = 'default') {
+  return {
+    automatic: `${prefix} automatic`,
+    rangeDirect: `${prefix} direct`,
+    rangeMap: `${prefix} map`,
+    rangeReduce: `${prefix} reduce`,
+    checkpointPreamble: `${prefix} preamble`,
+    agentManagement: `${prefix} agent`,
+  }
+}
+
+function compactionPolicy(eventSeq: number | null = null) {
+  return {
+    eventSeq,
+    maxPromptChars: 32_768,
+    overrides: {},
+    automatic: { available: true, defaultEnabled: true, enabled: true, overridden: false },
+    agentManagement: { available: true, defaultEnabled: true, enabled: true, overridden: false },
+    prompts: { defaults: prompts(), effective: prompts(), overridden: [] },
+    agentManagementNeeded: false,
+  }
+}
+
 function context(revision = 0): ContextSnapshot {
   return {
     sessionId: SID,
@@ -33,6 +56,7 @@ function context(revision = 0): ContextSnapshot {
       editable: true,
     }],
     preparations: [],
+    compactionPolicy: compactionPolicy(),
   }
 }
 
@@ -68,6 +92,19 @@ function remote(): SessionContextRemote {
     rewrite: vi.fn<SessionContextRemote['rewrite']>(async () => ({
       ok: true,
       value: { rewriteId: 'rewrite' as never, replacementSeq: 4, previousGenerationSeq: null, shadowedItemCount: 1, shadowedTokenCount: 8 },
+    })),
+    updateCompactionPolicy: vi.fn<SessionContextRemote['updateCompactionPolicy']>(async (_id, request) => ({
+      ok: true,
+      value: {
+        ...compactionPolicy(9),
+        overrides: request.overrides,
+        automatic: {
+          available: true,
+          defaultEnabled: true,
+          enabled: request.overrides.automaticEnabled ?? true,
+          overridden: request.overrides.automaticEnabled !== undefined,
+        },
+      },
     })),
     prepare: vi.fn<SessionContextRemote['prepare']>(async () => ({
       ok: true,
@@ -200,6 +237,8 @@ describe('SessionContextController', () => {
 
     await expect(controller.rewrite({ unitId: ContextUnitId('unit-1'), text: 'edited', mode: 'patch', continue: false }))
       .resolves.toMatchObject({ ok: true })
+    await expect(controller.updateCompactionPolicy({ automaticEnabled: false }))
+      .resolves.toMatchObject({ ok: true, value: { automatic: { enabled: false } } })
     await expect(controller.prepare({ startUnitId: ContextUnitId('unit-1'), endUnitId: ContextUnitId('unit-1') }))
       .resolves.toMatchObject({ ok: true })
     await expect(controller.editPreparation({ preparationId: 'prep' as never, text: 'edited summary', source: 'human' }))
@@ -210,6 +249,10 @@ describe('SessionContextController', () => {
     await expect(controller.searchHistory('compact' as never, 'needle')).resolves.toMatchObject({ ok: true })
 
     expect(api.rewrite).toHaveBeenCalledOnce()
+    expect(api.updateCompactionPolicy).toHaveBeenCalledWith(SID, {
+      expectedEventSeq: null,
+      overrides: { automaticEnabled: false },
+    }, expect.any(AbortSignal))
     expect(api.prepare).toHaveBeenCalledOnce()
     expect(api.editPreparation).toHaveBeenCalledOnce()
     expect(api.commitPreparation).toHaveBeenCalledOnce()

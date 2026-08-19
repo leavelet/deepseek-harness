@@ -11,7 +11,7 @@
 - heading "Context" [level=1]
 - text: Original context
 - paragraph: 4 units
-- button "Continue compaction review"
+- button "Context policy"
 - button "Refresh"
 - text: Conversation context
 - strong: ~608
@@ -21,6 +21,7 @@
 - strong: ~0
 - text: Estimated total
 - strong: ~608
+- paragraph: Conversation, system, and tools are fixed heuristic composition estimates. Total is anchored to the model’s latest prompt usage and is not their sum.
 - 'button "Select User #1"'
 - 'button "User #1 About 348 tokens Original request with ARCHIVE_FACT_42. background background background background background background background background background background background…"'
 - button "Edit this user prompt":
@@ -37,6 +38,10 @@
 - 'button "Select Assistant #10"'
 - 'button "Assistant #10 About 19 tokens Current answer derived from the old request."'
 - button "View complete content": •••
+- status:
+  - strong: Compaction summary awaiting review
+  - text: "Range #1–#4 · 2 units · about 571 tokens"
+  - button "Continue compaction review"
 - textbox "Message the agent"
 - button "Commands":
   - img

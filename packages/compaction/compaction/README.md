@@ -8,7 +8,7 @@ This package owns the Service Definition role of the compaction capability, spli
 
 | Package | Role |
 |---|---|
-| `@deepseek-ai/dsh-compaction` (this) | Service Definition: abstract service + `compaction/*` events + `CompactionResult` + correlated checkpoint-source constructor + tool-pairing boundary helpers |
+| `@deepseek-ai/dsh-compaction` (this) | Service Definition: abstract service + Session policy and prompt types + `compaction/*` events + `CompactionResult` + correlated checkpoint-source constructor + tool-pairing boundary helpers |
 | `@deepseek-ai/dsh-compaction-basic` | Service Provider: `ctx.tokenMeter` pressure + token-budget retention + `llm.stream()` summarization |
 | `@deepseek-ai/dsh-command-compact` | Consumer: the human `/compact` command over `ctx.compaction.compactNow()` |
 
@@ -16,11 +16,13 @@ Unlike the bash seam, this Service Definition depends on `@deepseek-ai/dsh-sessi
 
 ## Service API (`ctx.compaction`)
 
-All five operations are **abstract** — the backend owns trigger policy, retention, event sequencing, summarization, and reviewed-range preparation. Reusable request measurement is a separate service, [`ctx.tokenMeter`](../../llm/token-meter/README.md), rather than part of this Service Definition.
+All seven operations are **abstract** — the backend owns trigger policy, retention, Session overrides, event sequencing, summarization, and reviewed-range preparation. Reusable request measurement is a separate service, [`ctx.tokenMeter`](../../llm/token-meter/README.md), rather than part of this Service Definition.
 
 | Member | Semantics |
 |---|---|
 | `compactIfNeeded(agent, trigger, signal)` | Consider automatic compaction for `trigger: 'pressure' \| 'context-overflow'`. A pressure trigger may apply the backend's threshold and retained-tail policy; a confirmed overflow may force a useful balanced reduction. Returns the `CompactionResult`, or `null` when no safe range exists. A backend's summarization request is a direct `ctx.llm.stream()` call (not a loop step), so per-call interception happens at `llm/stream`. |
+| `readPolicy(agent)` | Return deployment availability and defaults, the latest append-only Session override, effective automatic and Agent-management switches, exact prompt values, and whether runtime Agent guidance is currently needed. |
+| `updatePolicy(agent, request, signal)` | Compare-and-set the complete Session override snapshot against its latest `compaction/policy` seq, append and flush a replacement event, and return the committed effective policy. Deployment-disabled behavior remains unavailable even when a Session requests it. |
 | `compactNow(agent, signal)` | Explicitly compact one useful balanced older span even below automatic pressure. It synchronously reserves idle turn admission before yielding, writes nothing when no useful span exists, records a standalone `compaction/* { turn: null }` attempt before summarization, and awaits its durability checkpoint before release. Expected operational failures use `ManualCompactionError`; cancellation rethrows the exact abort reason. |
 | `compactRegion(start, end, agent, signal?)` | Forcibly summarize surface nodes `[start, end]` (inclusive seqs) from `agent.session` into a single replacement node whose source comes from `compactCheckpointSource(compactionId)`. **Throws** if a compaction is already in progress, if `start`/`end` aren't surface nodes, or if `start` is positioned after `end` on the surface. The range is a SURFACE-POSITION span, not a numeric seq interval — after a prior replace lands a fresh high-seq summary node at the shadowed range's position, surface order no longer tracks seq order. |
 | `prepareRegion(request, agent, signal, onProgress)` | Produce a capacity-derived direct or map/reduce plan, deterministic chunks, durable call attempts and completions, and a generated summary for an already recorded exact span without changing the surface. The caller persists every progress item before review begins. |
@@ -66,11 +68,11 @@ The lock is the durable bracket, not a `WeakSet`, wrapper mutex, or client-side 
 
 ## Events
 
-The `compaction/*` events extend `SessionEventMap` (merge-extensible) via declaration merging — they are session events, not cordis `Events`, and every lifecycle or preparation record is log-only (no `surfaceOp`). Preparation records cover request, capacity plan, call attempt, completed call, ready summary, review edit, failure, and discard; `preparationId` correlates a later standard bracket. Per-event payloads and semantics are in the generated [persistence log event catalog](../../../docs/persistence-catalog.md).
+The `compaction/*` events extend `SessionEventMap` (merge-extensible) via declaration merging — they are session events, not cordis `Events`, and every lifecycle, preparation, or policy record is log-only (no `surfaceOp`). Preparation records cover request, capacity plan, call attempt, completed call, ready summary, review edit, failure, and discard; `preparationId` correlates a later standard bracket. `compaction/policy` is a last-wins complete Session override snapshot. Per-event payloads and semantics are in the generated [persistence log event catalog](../../../docs/persistence-catalog.md).
 
 ## Implementing a backend
 
-Subclass `CompactionEngine`, implement all five operations, and load the subclass as a plugin. Every successful backend creates its replacement user message source with `compactCheckpointSource(compactionId, sourceCommandId?)`; the required `compactionId` correlates the checkpoint with its `compaction/*` transaction, while `isCompactCheckpointSource()` recognizes the marker after persistence or cloning without depending on backend identity. A template- or model-backed implementation can live as a sibling package without changing callers or the shared token meter.
+Subclass `CompactionEngine`, implement all seven operations, and load the subclass as a plugin. Every successful backend creates its replacement user message source with `compactCheckpointSource(compactionId, sourceCommandId?)`; the required `compactionId` correlates the checkpoint with its `compaction/*` transaction, while `isCompactCheckpointSource()` recognizes the marker after persistence or cloning without depending on backend identity. A template- or model-backed implementation can live as a sibling package without changing callers or the shared token meter.
 
 ## Recognizing a checkpoint outside the host program (`./checkpoint`)
 

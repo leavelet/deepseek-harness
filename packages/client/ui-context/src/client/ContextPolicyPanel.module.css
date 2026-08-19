@@ -1,0 +1,240 @@
+.dialog {
+  width: min(1040px, calc(100vw - 48px));
+}
+
+.content {
+  min-height: min(680px, calc(100vh - 160px));
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 14px;
+}
+
+.switches {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.switchRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.switchTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.switchTitle strong {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+}
+
+.switchRow p,
+.promptHeading p,
+.note {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.switchActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.toggleOn,
+.toggleOff {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.toggleOn {
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.toggleOff {
+  background: var(--dsw-alias-bg-layer-3);
+}
+
+.toggleOn:disabled,
+.toggleOff:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.toggleOn span,
+.toggleOff span {
+  position: absolute;
+  top: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--dsw-alias-label-primary-inverted);
+  box-shadow: var(--dsw-shadow-lv1);
+  transition: left 120ms ease;
+}
+
+.toggleOn span {
+  left: 19px;
+}
+
+.toggleOff span {
+  left: 3px;
+}
+
+.promptEditor {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  min-height: 390px;
+  overflow: hidden;
+  border: 1px solid var(--dsw-alias-border-l3);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.promptNav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px;
+  border-right: 1px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-base);
+}
+
+.promptNavItem,
+.promptNavActive {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.promptNavItem:hover,
+.promptNavActive {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.overrideDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+}
+
+.promptPane {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  padding: 14px;
+}
+
+.promptHeading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.promptHeading h3 {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.promptPane textarea {
+  width: 100%;
+  min-height: 280px;
+  flex: 1;
+  resize: none;
+  box-sizing: border-box;
+  padding: 11px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  outline: none;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: var(--dsw-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.promptPane textarea:focus {
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+.promptFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.note {
+  margin: 0;
+}
+
+.error {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+@media (max-width: 760px) {
+  .switches {
+    grid-template-columns: 1fr;
+  }
+
+  .promptEditor {
+    grid-template-columns: 1fr;
+  }
+
+  .promptNav {
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--dsw-alias-border-l3);
+  }
+
+  .promptNavItem,
+  .promptNavActive {
+    flex: none;
+  }
+}

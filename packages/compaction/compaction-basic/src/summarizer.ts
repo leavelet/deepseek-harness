@@ -10,6 +10,7 @@ import type {
   ContentBlock, FinishReason, GenerateOptions, Message, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { renderRangePrompt } from './prompts.ts'
 
 /** Resolved policy fields needed to choose and cap one summarization call. */
 export interface SummaryConfig {
@@ -21,54 +22,6 @@ export interface SummaryConfig {
 /** Tags wrapping the structured summary inside the landed checkpoint node. */
 const SUMMARY_OPEN_TAG = '<compacted-summary>'
 const SUMMARY_CLOSE_TAG = '</compacted-summary>'
-
-/**
- * The summarization directive, delivered as the FINAL user message after the
- * replayed conversation rather than as a distinct summarizer system prompt.
- * Keeping the conversation's own system prompt, tools, and message prefix in
- * front of it makes the auxiliary call a genuine prefix of the last routed
- * request, so the provider's KV cache is reused instead of invalidated.
- */
-const COMPACTION_INSTRUCTION = [
-  'You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.',
-  '',
-  'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
-  '',
-  '## Primary Request and Intent',
-  "- [the user's original and evolving goals; quote verbatim where the exact wording matters]",
-  '',
-  '## Key Technical Concepts',
-  '- [technologies, frameworks, patterns, and conventions in play]',
-  '',
-  '## Files and Code',
-  '- [exact path: why it matters, key changes or snippets]',
-  '',
-  '## Errors and Fixes',
-  '- [error: how it was resolved, plus any related user feedback]',
-  '',
-  '## Pending Jobs',
-  '- [explicitly requested work not yet completed]',
-  '',
-  '## Current Work',
-  '- [precisely what was in progress at this checkpoint]',
-  '',
-  '## Next Step',
-  '- [the single next action, directly in line with the most recent request, or "(none)"]',
-  '',
-  '## Critical Context',
-  '- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]',
-  '',
-  'Rules:',
-  '- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.',
-  '- Capture user feedback and explicit instructions faithfully, especially corrections.',
-  '- Do NOT mention this summarization request or that the context was compacted.',
-  '- Output only the checkpoint text: do not call any tool or take any other action.',
-  `- If the conversation already contains a ${SUMMARY_OPEN_TAG} block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.`,
-].join('\n')
-
-/** Framing that makes the replacement user message established context. */
-const CHECKPOINT_PREAMBLE =
-  'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Later context wins if it conflicts with this checkpoint. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
 
 /**
  * The replayed conversation surface the summarizer condenses. Reproducing the
@@ -84,6 +37,10 @@ export interface PrefixSummarizationInput {
   readonly tools?: readonly ToolSchema[]
   /** The shadowed region, in surface order, that precedes the compaction instruction. */
   readonly messages: readonly Message[]
+  /** Exact final user instruction captured for this operation. */
+  readonly prompt: string
+  /** Exact checkpoint preamble captured for the eventual replacement. */
+  readonly checkpointPreamble: string
 }
 
 /** Position-local canonical document used by reviewed range compaction. */
@@ -92,6 +49,8 @@ export interface RangeSummarizationInput {
   readonly stage: 'direct' | 'map' | 'reduce'
   readonly document: string
   readonly preservationBrief?: string
+  readonly promptTemplate: string
+  readonly checkpointPreamble: string
 }
 
 /** One prefix-cache or position-local summarization input. */
@@ -104,7 +63,11 @@ export type SummarizationInput = PrefixSummarizationInput | RangeSummarizationIn
  */
 export function rangeSummarizationMessage(input: RangeSummarizationInput): Message {
   return createUserMessage({
-    content: [{ type: 'text', text: rangeInstruction(input) }],
+    content: [{ type: 'text', text: renderRangePrompt(
+      input.promptTemplate,
+      input.document,
+      input.preservationBrief,
+    ) }],
     source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
   })
 }
@@ -192,12 +155,18 @@ export async function summarizeWithLlm(
 
   const assembler = new BlockAssembler()
   const range = input.kind === 'range'
+  const prompt = range
+    ? renderRangePrompt(input.promptTemplate, input.document, input.preservationBrief)
+    : input.prompt
   const messages: Message[] = range
-    ? [rangeSummarizationMessage(input)]
+    ? [createUserMessage({
+      content: [{ type: 'text', text: prompt }],
+      source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
+    })]
     : [
       ...input.messages,
       createUserMessage({
-        content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+        content: [{ type: 'text', text: prompt }],
         source: { kind: 'plugin', plugin: 'dsh-compaction-basic' },
       }),
     ]
@@ -232,47 +201,18 @@ export async function summarizeWithLlm(
   }
 }
 
-/** Position-local map/reduce directive that never invents global current-work state. */
-function rangeInstruction(input: RangeSummarizationInput): string {
-  const task = input.stage === 'reduce'
-    ? 'Merge the partial summaries below into one checkpoint.'
-    : input.stage === 'direct'
-      ? 'Summarize the complete selected context below into one checkpoint.'
-      : 'Summarize the selected context fragment below.'
-  return [
-    'You are a context compaction engine for an AI coding assistant.',
-    task,
-    'The result replaces only this position in a larger conversation. Do not infer the global current task or next action.',
-    'Output exactly these Markdown sections in order. Use concise bullets and write "(none)" for an empty section.',
-    '',
-    '## Outcomes',
-    '## Decisions and Constraints',
-    '## Artifacts and State Changes',
-    '## Commands, Errors, and Results',
-    '## Background Facts Still in Force',
-    '## Open Threads Originating Here',
-    '## Literal Anchors',
-    '',
-    'Preserve exact paths, commands, identifiers, error strings, numeric values, signatures, and syntax fragments when they may be needed later.',
-    'Do not mention this summarization request or the compaction mechanism. Output only the checkpoint Markdown.',
-    input.preservationBrief === undefined || input.preservationBrief.trim() === ''
-      ? 'Additional preservation brief: (none)'
-      : `Additional preservation brief: ${input.preservationBrief}`,
-    '',
-    '<selected-context>',
-    input.document,
-    '</selected-context>',
-  ].join('\n')
-}
-
 /**
  * Wrap raw summary blocks in the durable checkpoint framing.
  * @param summary - safe text-only model output.
+ * @param checkpointPreamble - exact model-visible checkpoint guidance.
  * @returns content for the synthesized replacement user message.
  */
-export function frameSummary(summary: readonly ContentBlock[]): ContentBlock[] {
+export function frameSummary(
+  summary: readonly ContentBlock[],
+  checkpointPreamble: string,
+): ContentBlock[] {
   return [
-    { type: 'text', text: `${CHECKPOINT_PREAMBLE}\n\n${SUMMARY_OPEN_TAG}` },
+    { type: 'text', text: `${checkpointPreamble}\n\n${SUMMARY_OPEN_TAG}` },
     ...summary,
     { type: 'text', text: SUMMARY_CLOSE_TAG },
   ]

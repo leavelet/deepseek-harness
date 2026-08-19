@@ -1,6 +1,6 @@
 /** Virtualized current model-context view with bounded detail reads and same-Session rewrite. */
 
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import clsx from 'clsx'
 import {
@@ -13,8 +13,11 @@ import {
 import type { ContextUnit, ContextUnitDetail, ContextUnitId } from '@deepseek-ai/dsh-session-context/types'
 // Type-only: projection key merges for request-envelope and capacity figures.
 import type {} from '@deepseek-ai/dsh-token-meter/client'
+import { ContextActionDock } from './ContextActionDock.tsx'
+import type { ActiveContextPreparation } from './ContextActionDock.tsx'
 import { ContextEditor } from './ContextEditor.tsx'
 import { ContextPreparationPanel } from './ContextPreparationPanel.tsx'
+import { ContextPolicyPanel } from './ContextPolicyPanel.tsx'
 import { ContextUnitDetail as UnitDetail } from './ContextUnitDetail.tsx'
 import type { ContextControllerView } from './controller.ts'
 import type { ContextViewProps } from './slots.ts'
@@ -159,6 +162,7 @@ export function ContextView({
   loadEarlier,
   readUnit,
   rewrite,
+  updateCompactionPolicy,
   prepare,
   editPreparation,
   discardPreparation,
@@ -184,6 +188,7 @@ export function ContextView({
   const preservationBrief = useStore(state => state.preservationBrief)
   const reviewPreparationId = useStore(state => state.reviewPreparationId)
   const summaryDraft = useStore(state => state.summaryDraft)
+  const [policyOpen, setPolicyOpen] = useState(false)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const preparationDialogOpenRef = useRef(prepareOpen || reviewOpen)
   const units = controller.context?.units ?? []
@@ -193,7 +198,7 @@ export function ContextView({
       || preparation.status === 'ready'
       || preparation.status === 'failed'
       || preparation.status === 'committing'
-  )), [controller.context?.preparations])
+  )) as ActiveContextPreparation | undefined, [controller.context?.preparations])
   const trackedPreparation = useMemo(() => reviewPreparationId === null
     ? undefined
     : controller.context?.preparations.find(preparation => preparation.preparationId === reviewPreparationId), [
@@ -329,6 +334,7 @@ export function ContextView({
   const total = controller.context?.totalTokens ?? usedTokens
   const generation = controller.context?.replaceGeneration ?? 0
   const preparationBusy = controller.preparationOperation !== null
+  const policy = controller.context?.compactionPolicy
   const regenerationFirst = activePreparation === undefined
     ? undefined
     : units.find(unit => unit.startSeq === activePreparation.startSeq)
@@ -353,13 +359,14 @@ export function ContextView({
             </p>
           </div>
           <div className={css.headerActions}>
-            {activePreparation !== undefined && !reviewOpen && (
-              <Button size="sm" variant="outline" onClick={actions.openReview}>
-                {t(activePreparation.status === 'preparing'
-                  ? 'review.openPreparing'
-                  : activePreparation.status === 'failed'
-                    ? 'review.openFailed'
-                    : 'review.open')}
+            {policy !== undefined && (
+              <Button
+                size="sm"
+                variant="outline"
+                data-context-policy-open
+                onClick={() => { setPolicyOpen(true) }}
+              >
+                {t('policy.open')}
               </Button>
             )}
             <Button size="sm" variant="toolbar" onClick={() => { void refresh() }}>{t('status.refresh')}</Button>
@@ -385,6 +392,7 @@ export function ContextView({
               {`~${formatTokens(total ?? 0)}${contextWindow === undefined ? '' : ` / ${formatTokens(contextWindow)}`}`}
             </strong>
           </div>
+          <p className={css.metricNote}>{t('summary.estimateNote')}</p>
         </div>
 
         {controller.error !== null && (
@@ -418,6 +426,22 @@ export function ContextView({
           onDiscard={() => { void discardReview() }}
           onRegenerate={() => { void regenerateReview() }}
         />
+
+        {policy !== undefined && (
+          <ContextPolicyPanel
+            open={policyOpen}
+            policy={policy}
+            busy={controller.policyUpdating}
+            error={controller.error}
+            t={t}
+            onClose={() => { setPolicyOpen(false) }}
+            onSave={(overrides) => {
+              void updateCompactionPolicy(overrides).then((result) => {
+                if (result.ok) setPolicyOpen(false)
+              })
+            }}
+          />
+        )}
 
         {controller.status === 'loading' && controller.context === null && (
           <div className={css.centerStatus}>{t('status.loading')}</div>
@@ -472,50 +496,32 @@ export function ContextView({
           </div>
         )}
 
-        {selection !== null && (
-          <footer className={css.selectionBar}>
-            <span>
-              {t('selection.summary', { count: selection.count, tokens: formatTokens(selection.tokens) })}
-              {!selection.balanced && ` · ${t('selection.openTool')}`}
-            </span>
-            <div className={css.selectionActions}>
-              <Button size="sm" variant="ghost" onClick={() => { actions.clearSelection() }}>
-                {t('selection.clear')}
-              </Button>
-              {selection.end < units.length - 1 && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => {
-                    const first = units[selection.start]
-                    const last = units.at(-1)
-                    if (first !== undefined && last !== undefined) actions.selectRange(first.id, last.id)
-                  }}
-                >
-                  {t('selection.toEnd')}
-                </Button>
-              )}
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={running || removed || !selection.balanced || preparationBusy || activePreparation !== undefined}
-                onClick={actions.openPreparation}
-              >
-                {t('selection.compact')}
-              </Button>
-              {selectedUnit?.editable === true && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={running || removed || controller.rewriteUnitId !== null}
-                  onClick={() => { void openEditor(selectedUnit) }}
-                >
-                  {t('selection.edit')}
-                </Button>
-              )}
-            </div>
-          </footer>
-        )}
+        <ContextActionDock
+          preparation={activePreparation}
+          selection={selection === null ? null : {
+            count: selection.count,
+            tokens: selection.tokens,
+            balanced: selection.balanced,
+            canSelectToEnd: selection.end < units.length - 1,
+            editable: selectedUnit?.editable === true,
+          }}
+          running={running}
+          removed={removed}
+          preparationBusy={preparationBusy}
+          rewriteBusy={controller.rewriteUnitId !== null}
+          t={t}
+          onOpenPreparation={actions.openPreparation}
+          onOpenReview={actions.openReview}
+          onClearSelection={actions.clearSelection}
+          onSelectToEnd={selection === null || selection.end >= units.length - 1
+            ? undefined
+            : () => {
+              const first = units[selection.start]
+              const last = units.at(-1)
+              if (first !== undefined && last !== undefined) actions.selectRange(first.id, last.id)
+            }}
+          onEdit={selectedUnit?.editable === true ? () => { void openEditor(selectedUnit) } : undefined}
+        />
       </section>
 
       {detailId !== null && (

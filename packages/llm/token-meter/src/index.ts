@@ -133,6 +133,16 @@ export class TokenMeter extends Service {
   }
 
   /**
+   * Measure current request and surface totals without copying positional nodes.
+   * @param session - session to replay through its current durable tail.
+   * @param requestHeader - optional effective request envelope replacing the latest logged header.
+   * @returns detached deeply immutable pressure and surface totals.
+   */
+  measureTotals(session: Session, requestHeader?: EpochHeader): TokenMeasurementTotals {
+    return deepFreeze(structuredClone(this._totals(session, this._sync(session), requestHeader)))
+  }
+
+  /**
    * Measure full request pressure while copying only one positional surface range.
    * @param session - session to replay through its current durable tail.
    * @param from - inclusive current-surface position.
@@ -325,6 +335,7 @@ export class TokenMeter extends Service {
       // Session construction validates contiguous seqs, and the explicit
       // earlier-than-assistant check above therefore guarantees existence.
       const sourceEvent = log.at(seq)
+      /* v8 ignore next 3 -- only a forged non-contiguous Session can violate the guarantee above. */
       if (sourceEvent === undefined) {
         throw new Error(`token meter: assistant/message at seq ${event.seq} source seq ${seq} is missing`)
       }

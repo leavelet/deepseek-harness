@@ -30,6 +30,7 @@ export const KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   'command/done',
   'command/run',
   'compaction/end',
+  'compaction/policy',
   'compaction/preparation/attempted',
   'compaction/preparation/call',
   'compaction/preparation/discarded',

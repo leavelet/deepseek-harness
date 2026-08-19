@@ -41,10 +41,30 @@ interface ContextSnapshot {
   readonly hasEarlierUnits: boolean
   readonly units: readonly ContextUnit[]
   readonly preparations: readonly ContextPreparation[]
+  readonly compactionPolicy: CompactionSessionPolicy
 }
 ```
 
 Units follow current surface order and end only at tool-balanced cuts. `unitOffset` is the first returned unit's stable position in this snapshot; an earlier page can prepend only while generation identity and interval adjacency still match.
+
+## Compaction policy projection
+
+```ts type-equiv
+/** Session compaction-policy replacement submitted from the Context UI. */
+type ContextCompactionPolicyUpdateRequest = CompactionPolicyUpdateRequest
+```
+
+```ts type-equiv
+/** Complete explicit override state edited by the Context UI. */
+type ContextCompactionPolicyOverrides = CompactionPolicyOverrides
+```
+
+```ts type-equiv
+/** Effective compaction policy returned by Session Context inspection and updates. */
+type ContextCompactionPolicy = CompactionSessionPolicy
+```
+
+The aliases keep the Client-safe Remote vocabulary on Session Context while compaction remains the owner of policy semantics and validation. The snapshot carries the effective policy used by the current Agent composition; updates replace the complete explicit override state with compare-and-set revision checking.
 
 ## Reviewed preparation
 
@@ -176,6 +196,15 @@ Current model-context inspection and rewrite service.
 @Remote('inspect') async inspect( agent: Agent, request: ContextInspectRequest, signal: AbortSignal, ): Promise<ContextSnapshot>
 
 /**
+ * Durably replace Session compaction switches and prompt overrides.
+ * @param agent - live Agent whose Session owns the policy.
+ * @param request - complete override snapshot and expected policy event.
+ * @param signal - cancellation for validation and persistence.
+ * @returns committed effective policy.
+ */
+@Remote('updateCompactionPolicy') updateCompactionPolicy( agent: Agent, request: ContextCompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>
+
+/**
  * Return the complete model messages represented by one currently visible unit.
  * @param agent - live Agent whose current context owns the unit.
  * @param unitId - stable identity from a current inspection result.
@@ -267,7 +296,7 @@ commitPreparationInTurn( agent: Agent, request: ContextPreparationRef, signal: A
 @Remote('historySearch') historySearch( agent: Agent, request: ContextHistorySearchRequest, signal: AbortSignal, ): Promise<ContextHistorySearchResult>
 ```
 
-Types: [Agent](core.md) · [CompactionResult](compaction.md)
+Types: [Agent](core.md) · [CompactionResult](compaction.md) · [CompactionSessionPolicy](compaction.md)
 
-Source: [`packages/session/session-context/src/index.ts:107`](../../packages/session/session-context/src/index.ts)
+Source: [`packages/session/session-context/src/index.ts:109`](../../packages/session/session-context/src/index.ts)
 <!-- END GENERATED cordis-surface -->

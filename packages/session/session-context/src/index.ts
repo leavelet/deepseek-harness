@@ -25,6 +25,7 @@ import type {
   CompactionPreparationId as CompactionPreparationIdType,
   CompactionPreparationPlan,
   CompactionResult,
+  CompactionSessionPolicy,
 } from '@deepseek-ai/dsh-compaction'
 import type { CompactionDirectory } from '@deepseek-ai/dsh-compaction/directory'
 import { deriveEventMessage } from '@deepseek-ai/dsh-session'
@@ -45,6 +46,7 @@ import type {
   ContextHistorySearchRequest,
   ContextHistorySearchResult,
   ContextHistorySearchMatch,
+  ContextCompactionPolicyUpdateRequest,
   ContextInspectRequest,
   ContextSnapshot,
   ContextUnit,
@@ -217,7 +219,24 @@ export class SessionContextService extends TypertRemoteService {
           .slice(-this.maxPreparations)
           .map(preparationView),
       ),
+      compactionPolicy: compactionFor(this.ctx.compactions, agent).readPolicy(agent),
     })
+  }
+
+  /**
+   * Durably replace Session compaction switches and prompt overrides.
+   * @param agent - live Agent whose Session owns the policy.
+   * @param request - complete override snapshot and expected policy event.
+   * @param signal - cancellation for validation and persistence.
+   * @returns committed effective policy.
+   */
+  @Remote('updateCompactionPolicy')
+  updateCompactionPolicy(
+    agent: Agent,
+    request: ContextCompactionPolicyUpdateRequest,
+    signal: AbortSignal,
+  ): Promise<CompactionSessionPolicy> {
+    return compactionFor(this.ctx.compactions, agent).updatePolicy(agent, request, signal)
   }
 
   /**
@@ -1534,6 +1553,7 @@ function requirePreparationView(session: Session, preparationId: CompactionPrepa
 function preparationValue(state: PreparationState): CompactionPreparation {
   return {
     request: structuredClone(state.request.data),
+    ...state.plan === undefined ? {} : { plan: structuredClone(state.plan) },
     chunks: structuredClone(state.chunks),
     calls: structuredClone(state.calls).sort((left, right) => left.index - right.index),
     summary: structuredClone(state.summary),

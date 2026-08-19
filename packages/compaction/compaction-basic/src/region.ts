@@ -15,7 +15,7 @@ import {
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
-import type { CompactionPreparation, CompactionResult } from '@deepseek-ai/dsh-compaction'
+import type { CompactionPreparation, CompactionPromptSet, CompactionResult } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -25,9 +25,11 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { frameSummary } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
+import { renderRangePrompt } from './prompts.ts'
 
 interface RegionDependencies {
   readonly meter: TokenMeter
+  readonly prompts: Pick<CompactionPromptSet, 'automatic' | 'checkpointPreamble'>
   summarize(input: SummarizationInput, agent: Agent, signal?: AbortSignal): Promise<SummaryResult>
 }
 
@@ -51,6 +53,8 @@ interface PreparedCompaction extends SurfaceSelection {
 
 type SummarizedCompaction = PreparedCompaction & SummaryResult & {
   readonly checkpointMessage: UserMessage
+  readonly prompt: string
+  readonly checkpointPreamble: string
   readonly summarySource?: 'generated' | 'human' | 'model'
 }
 
@@ -319,9 +323,17 @@ export function commitPreparedSurfaceRegion(
   const callProvenance = finalCall.llmStreamCall === true
     ? { rawOutput: finalCall.rawOutput, llmStreamCall: true as const }
     : finalCall.rawOutput === undefined ? {} : { rawOutput: finalCall.rawOutput }
+  const prompt = preparation.plan?.prompts === undefined
+    ? dependencies.prompts.automatic
+    : preparation.plan.prompts[finalCall.stage === 'direct'
+      ? 'rangeDirect'
+      : finalCall.stage === 'map' ? 'rangeMap' : 'rangeReduce']
+  const checkpointPreamble = preparation.plan?.prompts?.checkpointPreamble
+    ?? dependencies.prompts.checkpointPreamble
   return compactSurfaceRegion(
     {
       meter: dependencies.meter,
+      prompts: { automatic: prompt, checkpointPreamble },
       summarize: () => Promise.resolve({
         summary: structuredClone([...summary]),
         provider: finalCall.provider,
@@ -476,7 +488,7 @@ function prepareCompaction(
     ...wholeSurface === undefined ? {} : { wholeSurfaceNodes: wholeSurface.nodes },
     selectedNodes,
     shadowedTokenCount: selectedNodes.reduce((total, node) => total + node.tokens, 0),
-    input: buildSummarizationInput(session, selection.shadowedSeqs),
+    input: buildSummarizationInput(session, selection.shadowedSeqs, dependencies.prompts),
   }
 }
 
@@ -490,8 +502,16 @@ async function summarizeCompaction(
   signal?: AbortSignal,
 ): Promise<SummarizedCompaction> {
   const summaryResult = await dependencies.summarize(prepared.input, agent, signal)
+  const prompt = prepared.input.kind === 'range'
+    ? renderRangePrompt(
+      prepared.input.promptTemplate,
+      prepared.input.document,
+      prepared.input.preservationBrief,
+    )
+    : prepared.input.prompt
+  const checkpointPreamble = prepared.input.checkpointPreamble
   const checkpointMessage = createUserMessage({
-    content: frameSummary(summaryResult.summary),
+    content: frameSummary(summaryResult.summary, checkpointPreamble),
     source: compactCheckpointSource(compactionId, sourceCommandId),
   })
   const framedSummaryTokenCount = dependencies.meter.estimateMessage(checkpointMessage)
@@ -503,6 +523,8 @@ async function summarizeCompaction(
   return {
     ...prepared,
     ...summaryResult,
+    prompt,
+    checkpointPreamble,
     checkpointMessage,
   }
 }
@@ -564,6 +586,7 @@ function commitCompactionBody(
     summary,
     provider,
     model,
+    prompt,
     maxTokens,
     usage,
     checkpointMessage,
@@ -587,6 +610,7 @@ function commitCompactionBody(
     shadowedTokenCount,
     provider,
     model,
+    prompt,
     ...maxTokens === undefined ? {} : { maxTokens },
     ...usage === undefined ? {} : { usage },
   })
@@ -629,6 +653,7 @@ function completeCompaction(
 function buildSummarizationInput(
   session: Session,
   shadowedSeqs: readonly number[],
+  prompts: Pick<CompactionPromptSet, 'automatic' | 'checkpointPreamble'>,
 ): SummarizationInput {
   const header = session.requestHeader()
   const log = session.readLog()
@@ -641,6 +666,8 @@ function buildSummarizationInput(
     ...header?.system === undefined ? {} : { system: header.system },
     ...header?.tools === undefined ? {} : { tools: header.tools },
     messages: regionMessages,
+    prompt: prompts.automatic,
+    checkpointPreamble: prompts.checkpointPreamble,
   }
 }
 

@@ -13,6 +13,72 @@ import type { CompactionId, CompactionPreparationId } from './brand.ts'
 
 export type { CompactionId, CompactionPreparationId }
 
+/** User-editable prompt set resolved for one Session compaction operation. */
+export interface CompactionPromptSet {
+  /** Final user instruction appended after the replayed prefix for automatic and `/compact` summaries. */
+  automatic: string
+  /** Position-local template for a reviewed range that fits one request. */
+  rangeDirect: string
+  /** Position-local template for one capacity-bounded selected-context fragment. */
+  rangeMap: string
+  /** Position-local template for merging partial summaries. */
+  rangeReduce: string
+  /** Model-visible preamble placed before the committed `<compacted-summary>` block. */
+  checkpointPreamble: string
+  /** Runtime-context reminder used only when Agent-assisted management is enabled and pressure requires action. */
+  agentManagement: string
+}
+
+/** Stable key naming one editable compaction prompt. */
+export type CompactionPromptKey = keyof CompactionPromptSet
+
+/** Complete Session-owned override snapshot; absent fields inherit deployment defaults. */
+export interface CompactionPolicyOverrides {
+  automaticEnabled?: boolean
+  agentManagementEnabled?: boolean
+  prompts?: Partial<CompactionPromptSet>
+}
+
+/** Effective availability and value of one independently controlled behavior. */
+export interface CompactionFeaturePolicy {
+  available: boolean
+  defaultEnabled: boolean
+  enabled: boolean
+  overridden: boolean
+}
+
+/** Effective Session compaction policy returned to trusted Host consumers. */
+export interface CompactionSessionPolicy {
+  eventSeq: number | null
+  /** Host-enforced per-prompt character bound for editors. */
+  maxPromptChars: number
+  /** Exact durable override snapshot, detached for compare-and-set editing. */
+  overrides: CompactionPolicyOverrides
+  automatic: CompactionFeaturePolicy
+  agentManagement: CompactionFeaturePolicy
+  prompts: {
+    defaults: CompactionPromptSet
+    effective: CompactionPromptSet
+    overridden: CompactionPromptKey[]
+  }
+  /** Whether the current request assembly needs the Agent-management reminder. */
+  agentManagementNeeded: boolean
+}
+
+/** Compare-and-set replacement of one Session's complete override snapshot. */
+export interface CompactionPolicyUpdateRequest {
+  expectedEventSeq: number | null
+  overrides: CompactionPolicyOverrides
+}
+
+/** Exact reviewed-range prompts captured before provider work starts. */
+export interface CompactionPreparationPrompts {
+  rangeDirect: string
+  rangeMap: string
+  rangeReduce: string
+  checkpointPreamble: string
+}
+
 /** Stable selected-span facts recorded before range summarization starts. */
 export interface CompactionPreparationRequest {
   preparationId: CompactionPreparationId
@@ -39,6 +105,10 @@ export interface CompactionPreparationPlan {
   outputTokenCap: number
   directInputTokens: number
   inputTokenBudget: number
+  /** Exact templates and framing used by this preparation; absent on older records. */
+  prompts?: CompactionPreparationPrompts
+  /** Session policy event that supplied {@link prompts}; `null` means deployment defaults. */
+  promptPolicySeq?: number | null
 }
 
 /** One deterministic direct, map, or reducer input in a range preparation. */
@@ -82,6 +152,8 @@ export type CompactionPreparationCall = {
 /** Complete generated preparation ready for review or a revalidated commit. */
 export interface CompactionPreparation {
   request: CompactionPreparationRequest
+  /** Capacity and prompt snapshot captured before calls; absent on older records. */
+  plan?: CompactionPreparationPlan
   chunks: CompactionPreparationChunk[]
   calls: CompactionPreparationCall[]
   summary: ContentBlock[]
@@ -145,6 +217,8 @@ declare module '@deepseek-ai/dsh-session/types' {
       model: string
       /** The generation cap the summarize call sent, when one applied. */
       maxTokens?: number
+      /** Exact automatic instruction or reviewed-range template; absent on older records. */
+      prompt?: string
       /** Provider-reported token usage for the summarization request, when emitted. */
       usage?: TokenUsage
     } & (
@@ -230,6 +304,8 @@ declare module '@deepseek-ai/dsh-session/types' {
     'compaction/preparation/discarded': {
       preparationId: CompactionPreparationId
     }
+    /** Last-wins Session overrides for automatic behavior and editable compaction prompts. */
+    'compaction/policy': CompactionPolicyOverrides
   }
 }
 

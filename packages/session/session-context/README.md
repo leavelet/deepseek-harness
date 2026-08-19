@@ -23,9 +23,10 @@ The [Session context-management decision](../../../.agents/notes/implemented/fea
 
 `ctx.sessionContext` addresses one live Agent and exports generated Typert Host and Client Remote contributions.
 
-- `inspect(agent, request, signal)` captures one stable surface cut and returns a tail-first page of tool-balanced units, token totals, route metadata, generation state, and recent durable preparations. `beforeIndex` is an exclusive unit position; `maxUnits` is capped by configuration.
+- `inspect(agent, request, signal)` captures one stable surface cut and returns a tail-first page of tool-balanced units, token totals, route metadata, generation state, recent durable preparations, and the effective Session compaction policy. `beforeIndex` is an exclusive unit position; `maxUnits` is capped by configuration.
 - `readUnit(agent, unitId, signal)` returns complete messages for one current unit. It rejects a stale, shadowed, malformed, or open tool-exchange identity.
 - `rewrite(agent, request, signal)` performs an idle same-Session replacement. `edit-and-continue` shadows the selected unit through the current tail; `patch` shadows only that unit. The request must name the loaded tail, and only user-authored or prior context-rewrite messages are editable. The Host retains image blocks and replaces prose.
+- `updateCompactionPolicy(agent, request, signal)` compare-and-sets the complete explicit override snapshot against `expectedEventSeq`, delegates validation and durability to the Agent's resolved compaction provider, and returns effective switches and prompts. An empty override snapshot restores deployment defaults.
 - `prepare(agent, request, signal)` durably records one selected balanced range, the exact model-capacity plan, every call attempt, and every completed direct or map/reduce call without changing the surface. Failed review projections distinguish attempted from completed calls. Only one preparing, ready, or committing preparation may be active.
 - `editPreparation()`, `discardPreparation()`, and `commitPreparation()` update, discard, or commit the durable review state. Commit revalidates membership, digest, price, tool balance, and summary shrink under short idle maintenance, then flushes the standard compaction bracket.
 - `commitPreparationInTurn()` performs the same revalidated commit inside a model tool's already-open turn.
@@ -44,7 +45,7 @@ Unit ids encode their endpoint seqs plus a digest of exact ordered membership. T
 
 ## Durability and authority
 
-Rewrites and compactions append replacement messages plus correlated lifecycle facts. They do not remove prior messages, undo filesystem or process effects, or rewrite Chat. `edit-and-continue` flushes the replacement before queuing a durable context run; the AgentLoop derives the next request directly from that generation without appending a fabricated user prompt.
+Rewrites and compactions append replacement messages plus correlated lifecycle facts. Compaction policy changes append a last-wins `compaction/policy` record without changing the current surface. These operations do not remove prior messages, undo filesystem or process effects, or rewrite Chat. `edit-and-continue` flushes the replacement before queuing a durable context run; the AgentLoop derives the next request directly from that generation without appending a fabricated user prompt.
 
 Checkpoint recall resolves only seqs cited by durable `compaction/summary` records in the addressed Session. Attachment references remain the original authorized values; this service does not add a cross-Session read path or a second history store.
 

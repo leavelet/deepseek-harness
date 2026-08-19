@@ -67,6 +67,7 @@ export function apply(ctx: ClientContext): void {
         loadEarlier: () => controller.loadEarlier(),
         readUnit: unitId => controller.readUnit(unitId),
         rewrite: request => controller.rewrite(request),
+        updateCompactionPolicy: overrides => controller.updateCompactionPolicy(overrides),
         prepare: request => controller.prepare(request),
         editPreparation: request => controller.editPreparation(request),
         discardPreparation: request => controller.discardPreparation(request),

@@ -18,12 +18,82 @@ Compaction extends [`SessionEventMap`](session.md) with lock, summary, pruning, 
 | `compaction/preparation/planned`, `attempted` | Capacity-derived direct or map/reduce strategy, initial chunks, and one exact provider call envelope before streaming starts. |
 | `compaction/preparation/call` | One completed direct, map, or reduce provider call with its summary, route, usage, and source chunk indexes. |
 | `compaction/preparation/ready`, `edited`, `failed`, `discarded` | Generated chunk plan and summary, latest review edit, terminal preparation failure, or review discard. |
+| `compaction/policy` | Last-wins complete Session override for automatic and Agent-management switches plus individual prompt values. |
 
 The lock brackets the **whole** operation: `compaction/start` is appended first, then summarization, the `compaction/summary` record, and the `user/message` replacement all land, and only then `compaction/end`. Releasing the lock last turns a crash mid-operation into a detectable orphaned lock (a `compaction/start` with no matching `compaction/end`) rather than a `compaction/end` that falsely claims compaction finished.
 
 The markers are lock time points, not an exclusive container. An unrelated idle injection can appear between a standalone manual start and end while summarization is pending. The manual path revalidates only its selected positional span, so that injected context survives after the replacement checkpoint. A live unmatched start blocks every entry point; an unmatched start before a newer `session/end-seed` is stale evidence from a prior lifecycle and is ignored.
 
 These variants are merged inside a `declare module '@deepseek-ai/dsh-session/types'` block, so — unlike the top-level types on the other subsystem pages — they are not pasted as a drift-checked ` ```ts type-equiv ` block (the `verify-type-equiv` extractor matches only top-level declarations by name). The payload table above is the catalog entry; follow the source link for the authoritative fields.
+
+## Session policy and prompts
+
+```ts type-equiv
+/** User-editable prompt set resolved for one Session compaction operation. */
+interface CompactionPromptSet {
+  /** Final user instruction appended after the replayed prefix for automatic and `/compact` summaries. */
+  automatic: string
+  /** Position-local template for a reviewed range that fits one request. */
+  rangeDirect: string
+  /** Position-local template for one capacity-bounded selected-context fragment. */
+  rangeMap: string
+  /** Position-local template for merging partial summaries. */
+  rangeReduce: string
+  /** Model-visible preamble placed before the committed `<compacted-summary>` block. */
+  checkpointPreamble: string
+  /** Runtime-context reminder used only when Agent-assisted management is enabled and pressure requires action. */
+  agentManagement: string
+}
+```
+
+```ts type-equiv
+/** Complete Session-owned override snapshot; absent fields inherit deployment defaults. */
+interface CompactionPolicyOverrides {
+  automaticEnabled?: boolean
+  agentManagementEnabled?: boolean
+  prompts?: Partial<CompactionPromptSet>
+}
+```
+
+```ts type-equiv
+/** Effective availability and value of one independently controlled behavior. */
+interface CompactionFeaturePolicy {
+  available: boolean
+  defaultEnabled: boolean
+  enabled: boolean
+  overridden: boolean
+}
+```
+
+```ts type-equiv
+/** Effective Session compaction policy returned to trusted Host consumers. */
+interface CompactionSessionPolicy {
+  eventSeq: number | null
+  /** Host-enforced per-prompt character bound for editors. */
+  maxPromptChars: number
+  /** Exact durable override snapshot, detached for compare-and-set editing. */
+  overrides: CompactionPolicyOverrides
+  automatic: CompactionFeaturePolicy
+  agentManagement: CompactionFeaturePolicy
+  prompts: {
+    defaults: CompactionPromptSet
+    effective: CompactionPromptSet
+    overridden: CompactionPromptKey[]
+  }
+  /** Whether the current request assembly needs the Agent-management reminder. */
+  agentManagementNeeded: boolean
+}
+```
+
+```ts type-equiv
+/** Compare-and-set replacement of one Session's complete override snapshot. */
+interface CompactionPolicyUpdateRequest {
+  expectedEventSeq: number | null
+  overrides: CompactionPolicyOverrides
+}
+```
+
+Deployment configuration owns availability and defaults; a Session override can disable an available behavior but cannot enable a deployment-disabled one. `eventSeq` binds an editor to the policy it loaded. The prompt set is exact model-visible input: automatic calls and reviewed preparations capture the values they use before provider work, while Agent guidance enters through the logged runtime-context snapshot path.
 
 ## `CompactionResult`
 
@@ -63,6 +133,16 @@ interface CompactionResult {
 ## Reviewed preparation types
 
 ```ts type-equiv
+/** Exact reviewed-range prompts captured before provider work starts. */
+interface CompactionPreparationPrompts {
+  rangeDirect: string
+  rangeMap: string
+  rangeReduce: string
+  checkpointPreamble: string
+}
+```
+
+```ts type-equiv
 /** Stable selected-span facts recorded before range summarization starts. */
 interface CompactionPreparationRequest {
   preparationId: CompactionPreparationId
@@ -93,6 +173,10 @@ interface CompactionPreparationPlan {
   outputTokenCap: number
   directInputTokens: number
   inputTokenBudget: number
+  /** Exact templates and framing used by this preparation; absent on older records. */
+  prompts?: CompactionPreparationPrompts
+  /** Session policy event that supplied {@link prompts}; `null` means deployment defaults. */
+  promptPolicySeq?: number | null
 }
 ```
 
@@ -144,6 +228,8 @@ type CompactionPreparationCall = {
 /** Complete generated preparation ready for review or a revalidated commit. */
 interface CompactionPreparation {
   request: CompactionPreparationRequest
+  /** Capacity and prompt snapshot captured before calls; absent on older records. */
+  plan?: CompactionPreparationPlan
   chunks: CompactionPreparationChunk[]
   calls: CompactionPreparationCall[]
   summary: ContentBlock[]
@@ -161,7 +247,7 @@ Automatic callers state why policy is running; implementations may treat confirm
 type CompactionTrigger = 'pressure' | 'context-overflow'
 ```
 
-`CompactionEngine` exposes automatic `compactIfNeeded`, idle `compactNow`, explicit `compactRegion`, read-only `prepareRegion`, and revalidated `commitPrepared`. `compactNow()` runs as agent maintenance between turns and writes a standalone `turn: null` bracket. `commitPrepared()` accepts either idle admission or the caller's already-open turn. Every backend creates replacement message sources with `compactCheckpointSource()`. Implementations forward cancellation to provider work. The seam owns no pricing API: [`ctx.tokenMeter`](token-meter.md) owns estimation and positional ranges, while `dsh-compaction-basic` owns retention, event sequencing, direct-fit planning, map/reduce fallback, and configuration.
+`CompactionEngine` exposes policy `readPolicy`/`updatePolicy`, automatic `compactIfNeeded`, idle `compactNow`, explicit `compactRegion`, read-only `prepareRegion`, and revalidated `commitPrepared`. `compactNow()` runs as agent maintenance between turns and writes a standalone `turn: null` bracket. `commitPrepared()` accepts either idle admission or the caller's already-open turn. Every backend creates replacement message sources with `compactCheckpointSource()`. Implementations forward cancellation to provider work. The seam owns no pricing API: [`ctx.tokenMeter`](token-meter.md) owns estimation and positional ranges, while `dsh-compaction-basic` owns retention, event sequencing, direct-fit planning, map/reduce fallback, and configuration.
 
 Providers register with `ctx.compactions`; `CompactionDirectory.resolve(agent)` selects the exact Agent-scoped provider and otherwise uses a process fallback. This lets Session Context commit through the provider mounted by the Agent preset instead of assuming one root implementation.
 
@@ -244,6 +330,25 @@ Abstract compaction service. Implementations own trigger policy, retention, and 
 abstract compactIfNeeded( agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal, ): Promise<CompactionResult | null>
 
 /**
+ * Read deployment defaults, durable Session overrides, and the effective
+ * automatic/Agent-management policy without materializing the Session log.
+ * @param agent - Agent whose composition and Session select the policy.
+ * @returns detached effective policy and exact prompt values.
+ */
+abstract readPolicy(agent: CompactionAgentContext): CompactionSessionPolicy
+
+/**
+ * Durably replace one Session's complete policy override snapshot.
+ * Implementations compare {@link CompactionPolicyUpdateRequest.expectedEventSeq}
+ * before appending, flush before returning, and do not cancel an active compaction.
+ * @param agent - Agent whose Session owns the override.
+ * @param request - compare-and-set replacement of every explicit override.
+ * @param signal - request cancellation for validation and durability.
+ * @returns the committed effective policy.
+ */
+abstract updatePolicy( agent: CompactionAgentContext, request: CompactionPolicyUpdateRequest, signal: AbortSignal, ): Promise<CompactionSessionPolicy>
+
+/**
  * Explicitly compact useful history even below automatic pressure thresholds.
  * Implementations synchronously start an idle task before any asynchronous
  * work, select a useful range without writing on a no-op, then
@@ -315,7 +420,7 @@ abstract commitPrepared( preparation: CompactionPreparation, summary: readonly i
 
 Types: [CommandId](commands.md) · [ContentBlock](llm-streaming.md)
 
-Source: [`packages/compaction/compaction/src/index.ts:112`](../../packages/compaction/compaction/src/index.ts)
+Source: [`packages/compaction/compaction/src/index.ts:121`](../../packages/compaction/compaction/src/index.ts)
 
 <a id="ctxcompactions--compactiondirectory"></a>
 

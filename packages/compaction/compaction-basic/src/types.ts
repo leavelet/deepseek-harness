@@ -5,6 +5,7 @@
  */
 
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { CompactionPromptSet } from '@deepseek-ai/dsh-compaction'
 
 /** Policy fields shared by the default policy and exact model overrides. */
 export interface CompactionPolicyConfig {
@@ -48,6 +49,10 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Permit pressure-triggered Agent context-management guidance. Defaults to `true`. */
+  agentManagement?: boolean
+  /** Deployment prompt defaults; omitted fields retain the shipped prompt. */
+  prompts?: Partial<CompactionPromptSet>
 }
 
 /** Exactly one validated retention form. */
@@ -73,6 +78,8 @@ interface ResolvedPolicyFields {
 export type ResolvedConfig = ResolvedPolicyFields & ResolvedRetention & {
   readonly modelPolicies: readonly Readonly<ModelCompactPolicyConfig>[]
   readonly auto: boolean
+  readonly agentManagement: boolean
+  readonly prompts: CompactionPromptSet
 }
 
 /** Fully merged policy for one routed conversation target, before capacity scaling. */

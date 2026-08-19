@@ -1942,6 +1942,36 @@
     },
     {
       "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPromptSet",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPolicyOverrides",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionFeaturePolicy",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionSessionPolicy",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPolicyUpdateRequest",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
+      "symbol": "CompactionPreparationPrompts",
+      "source": "packages/compaction/compaction/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/compaction.md",
       "symbol": "CompactionPreparationRequest",
       "source": "packages/compaction/compaction/src/types.ts"
     },
@@ -1993,6 +2023,21 @@
     {
       "doc": "docs/subsystems/session-context.md",
       "symbol": "ContextSnapshot",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextCompactionPolicyUpdateRequest",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextCompactionPolicyOverrides",
+      "source": "packages/session/session-context/src/types.ts"
+    },
+    {
+      "doc": "docs/subsystems/session-context.md",
+      "symbol": "ContextCompactionPolicy",
       "source": "packages/session/session-context/src/types.ts"
     },
     {

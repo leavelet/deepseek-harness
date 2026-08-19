@@ -85,6 +85,11 @@ describe('SessionContextService', () => {
     expect(first.units[0]?.preview).toBe('hello context')
     expect(first.surfaceTokens).toBeGreaterThan(0)
     expect(first).toMatchObject({ unitCount: 2, unitOffset: 0, hasEarlierUnits: false })
+    expect(first.compactionPolicy).toMatchObject({
+      eventSeq: null,
+      automatic: { available: false, enabled: false },
+      agentManagement: { available: true, enabled: true },
+    })
 
     const tail = await ctx.sessionContext.inspect(agent, { maxUnits: 1 }, new AbortController().signal)
     expect(tail).toMatchObject({ unitCount: 2, unitOffset: 1, hasEarlierUnits: true })
@@ -104,6 +109,33 @@ describe('SessionContextService', () => {
     const detail = ctx.sessionContext.readUnit(agent, second.units[0]!.id, new AbortController().signal)
     expect(detail.messages).toHaveLength(1)
     expect(detail.messages[0]?.content).toEqual([{ type: 'text', text: 'hello context' }])
+  })
+
+  it('compare-and-sets Session compaction policy through the resolved Agent provider', async () => {
+    const { ctx } = await harness()
+    const agent = ctx.agentLoop.create(SessionId('context-policy'), { provider: 'mock', model: 'mock' })
+    const initial = await ctx.sessionContext.inspect(agent, {}, new AbortController().signal)
+    const rangeDirect = 'Direct {{document}}\nBrief {{preservation_brief}}'
+
+    const changed = await ctx.sessionContext.updateCompactionPolicy(agent, {
+      expectedEventSeq: initial.compactionPolicy.eventSeq,
+      overrides: {
+        agentManagementEnabled: false,
+        prompts: { rangeDirect },
+      },
+    }, new AbortController().signal)
+    expect(changed).toMatchObject({
+      overrides: { agentManagementEnabled: false, prompts: { rangeDirect } },
+      agentManagement: { enabled: false, overridden: true },
+      prompts: { effective: { rangeDirect }, overridden: ['rangeDirect'] },
+    })
+    await expect(ctx.sessionContext.updateCompactionPolicy(agent, {
+      expectedEventSeq: null,
+      overrides: {},
+    }, new AbortController().signal)).rejects.toThrow(/policy changed before update/)
+
+    const inspected = await ctx.sessionContext.inspect(agent, {}, new AbortController().signal)
+    expect(inspected.compactionPolicy).toBe(changed)
   })
 
   it('edits one unit through the current tail and continues without another prompt', async () => {

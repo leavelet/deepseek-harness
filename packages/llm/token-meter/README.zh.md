@@ -10,13 +10,14 @@
 
 ## 测量约定
 
-`ctx.tokenMeter` 直接公开三个操作：
+`ctx.tokenMeter` 直接公开四个操作：
 
 - `measure(session, requestHeader?)` 在同一个已消费日志 revision 上返回请求压力与当前已计价表层。
+- `measureTotals(session, requestHeader?)` 返回相同的请求与表层总量，但不复制位置节点。
 - `measureRange(session, from, to, requestHeader?)` 返回相同总量，但只复制一个半开的位置表层范围。
 - `estimateMessage(message)` 使用固定启发式规则为一条消息计价。
 
-两种测量方法都会同步一次，并返回独立且深度不可变的值。`totalTokens` 是请求与响应压力，`surfaceTokens` 是完整的仅表层启发式总量。`requestHeader` 覆盖只影响压力字段；表层字段仍描述当前会话。`measure()` 会克隆全部位置节点；`measureRange()` 校验 `from..to`、报告 `rangeStart`，并只克隆该切片。
+所有测量方法都会同步一次，并返回独立且深度不可变的值。`totalTokens` 是请求与响应压力，`surfaceTokens` 是完整的仅表层启发式总量。`requestHeader` 覆盖只影响压力字段；表层字段仍描述当前会话。`measure()` 会克隆全部位置节点，`measureTotals()` 不复制节点，`measureRange()` 则校验 `from..to`、报告 `rangeStart`，并只克隆该切片。
 
 fold 跟踪完整请求标头快照、步骤边界、表层追加与替换、成功 assistant 消息、提供方用量，以及每条 assistant 消息引用的分片 seq。只有当最新成功调用的规范请求 envelope 与已测量 envelope 匹配，且其总量不低于该调用的完整启发式锚点时，才会复用提供方用量；后续成功会替换较早锚点。否则会对当前 envelope 与表层进行完整估算。表层变更保持相对于匹配锚点的带符号值，包括缩减替换后的负 delta。
 
@@ -64,6 +65,6 @@ fold 跟踪完整请求标头快照、步骤边界、表层追加与替换、成
 ## 已知限制与暂缓事项
 
 - **固定启发式规则是近似值**：没有可复用提供方用量的内容按字符数加结构开销计价，而不是使用精确提供方 tokenizer 或请求 serializer。
-- **完整测量会克隆当前表层**：只需要选中位置的消费方必须使用 `measureRange()`；需要比较完整表层的压力策略仍会支付 O(surface) 成本。
+- **完整测量会克隆当前表层**：只需要总量的消费方使用 `measureTotals()`，需要选中位置的消费方使用 `measureRange()`。
 - **提供方用量只能为完全相同的规范 envelope 复用**：提示词、前缀、工具、提供方、模型或调用配置变更都会有意回退到完整启发式估算。
 - **保守处理缺少源事件 seq 的遗留记录**：没有 `sourceEventSeqs` 的 assistant 消息无法区分提供方输出与 listener 改写，因此 fold 不会声称已知空流或精确分片流。

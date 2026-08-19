@@ -15,6 +15,8 @@ import type {
   CompactionPreparationProgress,
   CompactionPreparationRequest,
   CompactionResult,
+  CompactionPolicyUpdateRequest,
+  CompactionSessionPolicy,
 } from './types.ts'
 
 export type {
@@ -27,6 +29,13 @@ export type {
   CompactionPreparationRequest,
   CompactionPreparationStage,
   CompactionResult,
+  CompactionFeaturePolicy,
+  CompactionPolicyOverrides,
+  CompactionPolicyUpdateRequest,
+  CompactionPreparationPrompts,
+  CompactionPromptKey,
+  CompactionPromptSet,
+  CompactionSessionPolicy,
 } from './types.ts'
 export { CompactionId, CompactionPreparationId } from './brand.ts'
 export { toolPairingBalancedAfter, toolPairingBalancedBefore, toolPairingCutBalances } from './tool-pairing.ts'
@@ -135,6 +144,29 @@ export abstract class CompactionEngine extends Service {
     trigger: CompactionTrigger,
     signal: AbortSignal,
   ): Promise<CompactionResult | null>
+
+  /**
+   * Read deployment defaults, durable Session overrides, and the effective
+   * automatic/Agent-management policy without materializing the Session log.
+   * @param agent - Agent whose composition and Session select the policy.
+   * @returns detached effective policy and exact prompt values.
+   */
+  abstract readPolicy(agent: CompactionAgentContext): CompactionSessionPolicy
+
+  /**
+   * Durably replace one Session's complete policy override snapshot.
+   * Implementations compare {@link CompactionPolicyUpdateRequest.expectedEventSeq}
+   * before appending, flush before returning, and do not cancel an active compaction.
+   * @param agent - Agent whose Session owns the override.
+   * @param request - compare-and-set replacement of every explicit override.
+   * @param signal - request cancellation for validation and durability.
+   * @returns the committed effective policy.
+   */
+  abstract updatePolicy(
+    agent: CompactionAgentContext,
+    request: CompactionPolicyUpdateRequest,
+    signal: AbortSignal,
+  ): Promise<CompactionSessionPolicy>
 
   /**
    * Explicitly compact useful history even below automatic pressure thresholds.

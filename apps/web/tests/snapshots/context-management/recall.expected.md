@@ -11,6 +11,7 @@
 - heading "Context" [level=1]
 - text: Context version 1
 - paragraph: 3 units
+- button "Context policy"
 - button "Refresh"
 - text: Conversation context
 - strong: ~183
@@ -20,6 +21,7 @@
 - strong: ~0
 - text: Estimated total
 - strong: ~183
+- paragraph: Conversation, system, and tools are fixed heuristic composition estimates. Total is anchored to the model’s latest prompt usage and is not their sum.
 - 'button "Select Background context #24"'
 - 'button "Background context Compaction checkpoint #24 About 146 tokens This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established back…"'
 - button "View complete content": •••

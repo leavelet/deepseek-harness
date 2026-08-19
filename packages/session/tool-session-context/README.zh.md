@@ -41,21 +41,23 @@ Compaction and rewrite never delete the append-only log or roll back files, proc
 Use history_read or history_search with a checkpoint_id to recover exact shadowed originals. Returned tool results become ordinary new context, so recall only what the task needs.
 ```
 
+它还会注册一项动态运行时上下文。只有已解析 Session 策略启用 Agent 管理，并且 compaction-basic 把压力标记为需要处理时，该项才会出现；出现期间使用策略中准确且可编辑的 `agentManagement` 提示词。运行时上下文日志会保留模型可见提醒及之后清除它的快照。
+
 ## 模型体验
 
 ### 工具 schema 与指导
 
 #### 模型看到什么
 
-当该插件位于 Agent 组合中时，模型会收到生成[工具目录](../../../docs/tool-catalog.md#deepseek-aidsh-tool-session-context)中的八项 schema，以及上文逐字引用的稳定指导。
+当该插件位于 Agent 组合中时，模型会收到生成[工具目录](../../../docs/tool-catalog.md#deepseek-aidsh-tool-session-context)中的八项 schema，以及上文逐字引用的稳定指导。只有已解析策略报告需要 Agent 管理时，才会出现压力提醒。
 
 #### Token 影响
 
-Schema 与指导增加固定请求前缀成本。`maxUnits`、历史字节、搜索字节与结果数会限制数据相关工具结果。
+Schema 与稳定指导增加固定请求前缀成本。动态提醒只在压力需要 Agent 行动时增加 token。`maxUnits`、历史字节、搜索字节与结果数会限制数据相关工具结果。
 
 #### KV Cache 影响
 
-只要插件配置与工具集合不变，schema 和指导前缀就保持稳定。增加、移除或重新配置插件可能从第一个变化的 schema 或提示词 token 开始使复用失效。
+只要插件配置与工具集合不变，schema 和稳定指导前缀就保持不变。运行时上下文项会在提示词与需要状态不变时保持字节稳定；进入或离开该状态会从变化的上下文快照开始使复用失效。
 
 ### 检查与召回结果
 

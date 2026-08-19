@@ -478,6 +478,10 @@ export interface BasicCompactionConfig extends CompactionPolicyConfig {
   modelPolicies?: ModelCompactPolicyConfig[]
   /** Enable automatic step-boundary pressure and overflow-recovery listeners. Defaults to `true`. */
   auto?: boolean
+  /** Permit pressure-triggered Agent context-management guidance. Defaults to `true`. */
+  agentManagement?: boolean
+  /** Deployment prompt defaults; omitted fields retain the shipped prompt. */
+  prompts?: Partial<CompactionPromptSet>
 }
 
 /** Policy fields shared by the default policy and exact model overrides. */
@@ -517,7 +521,9 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
 }
 ```
 
-Source: [`packages/compaction/compaction-basic/src/types.ts:46`](../packages/compaction/compaction-basic/src/types.ts)
+Depends on: [`CompactionPromptSet`](../packages/compaction/compaction/src/index.ts)
+
+Source: [`packages/compaction/compaction-basic/src/types.ts:47`](../packages/compaction/compaction-basic/src/types.ts)
 
 <a id="deepseek-aidsh-compaction-tool-result-pruner"></a>
 
@@ -1580,7 +1586,7 @@ export interface SessionContextConfig {
 }
 ```
 
-Source: [`packages/session/session-context/src/types.ts:18`](../packages/session/session-context/src/types.ts)
+Source: [`packages/session/session-context/src/types.ts:21`](../packages/session/session-context/src/types.ts)
 
 <a id="deepseek-aidsh-session-persistence-jsonl"></a>
 
@@ -2579,7 +2585,7 @@ Source: [`packages/workflow/tool-ralph/src/index.ts:23`](../packages/workflow/to
 
 ## `@deepseek-ai/dsh-tool-session-context`
 
-Requires: `tools` · `systemPrompt` · `sessionContext`
+Requires: `tools` · `systemPrompt` · `sessionContext` · `compactions`
 
 ```ts config-catalog
 /** Deployment bounds for model-facing Context reads. */
@@ -2595,7 +2601,7 @@ export interface Config {
 }
 ```
 
-Source: [`packages/session/tool-session-context/src/index.ts:20`](../packages/session/tool-session-context/src/index.ts)
+Source: [`packages/session/tool-session-context/src/index.ts:21`](../packages/session/tool-session-context/src/index.ts)
 
 <a id="deepseek-aidsh-tool-session-query"></a>
 
