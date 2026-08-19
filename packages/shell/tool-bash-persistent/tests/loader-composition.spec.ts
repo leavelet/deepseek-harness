@@ -132,6 +132,12 @@ suite('persistent Bash through a real cordis.yml Loader composition', () => {
 
     expect(context.tools.schemas().map(schema => schema.name)).toEqual(['bash'])
     await execute('state', 'export KEEP=loader; mkdir -p nested; cd nested')
+    expect(text(await execute('backend-prompt', 'printf "%s" "$PS1"'))).toBe('dsh> ')
+    const shell = context.terminals.list(owner)[0]
+    expect(shell).toBeDefined()
+    const readiness = context.terminals.startSend(owner, shell!.sessionId, { text: 'true', submit: true })
+    expect((await readiness.done).waitReason).toBe('stdin_read')
+
     const observed = text(await execute('observe', 'printf "cwd=%s keep=%s\\n" "$PWD" "$KEEP"'))
     expect(observed).toContain(`cwd=${join(root, 'nested')} keep=loader`)
     expect(observed).not.toContain('DSH_PERSISTENT_BASH')
@@ -148,6 +154,10 @@ suite('persistent Bash through a real cordis.yml Loader composition', () => {
       "cat <<'EOF'\nalpha\nbeta\nEOF",
     ))
     expect(heredoc).toBe('alpha\nbeta')
+
+    const syntaxError = text(await execute('syntax-error', 'if then'))
+    expect(syntaxError).toContain('syntax error')
+    expect(syntaxError).toContain('[exit code: 2]')
 
     const large = text(await execute('large-output', 'seq 1 12050'))
     expect(large.startsWith('1\n2\n3\n')).toBe(true)

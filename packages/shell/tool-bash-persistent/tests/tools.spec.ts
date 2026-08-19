@@ -75,8 +75,6 @@ function call(
 
 type StubMode =
   | 'normal'
-  | 'prompt-only'
-  | 'prompt-crlf'
   | 'empty-read'
   | 'stalled-read'
   | 'exit'
@@ -84,8 +82,10 @@ type StubMode =
   | 'unknown-exit'
   | 'wait-for-abort'
   | 'end-on-abort'
+  | 'end-on-timeout-empty-read'
   | 'idle-then-normal'
   | 'large'
+  | 'double-newline'
   | 'nonzero'
   | 'torn-status'
   | 'finish-torn-status'
@@ -94,19 +94,18 @@ type StubMode =
   | 'init-timeout'
   | 'spawn-error'
   | 'send-error'
-  | 'prompt-after-idle'
-  | 'incremental-fallback'
   | 'empty-page-after-latest'
   | 'paged-scrollback'
 
 class StubPtySession implements TerminalBackendSession {
-  readonly motd = '__DSH_PERSISTENT_BASH_PROMPT__ '
+  readonly motd = 'stub> '
   readonly pid = 123
   statusValue: TerminalSessionStatus = { kind: 'running' }
   scrollback = this.motd
   closed: string[] = []
   mode: StubMode
   sends = 0
+  sent: string[] = []
   pendingText = ''
   historyTruncated = false
 
@@ -116,6 +115,7 @@ class StubPtySession implements TerminalBackendSession {
 
   startSend(request: TerminalSendRequest): TerminalSendOperation {
     this.sends += 1
+    this.sent.push(request.text)
     if (request.text.startsWith('stty -echo')) {
       if (this.mode === 'init-exit') {
         this.statusValue = { kind: 'exited', exitCode: 1, signal: null }
@@ -127,12 +127,12 @@ class StubPtySession implements TerminalBackendSession {
       return this.operation(Promise.resolve(this.result(this.motd, 'stdin_read')))
     }
     if (this.mode === 'send-error') throw new Error('stub send failed')
-    if (this.mode === 'wait-for-abort' || this.mode === 'end-on-abort') {
+    if (this.mode === 'wait-for-abort' || this.mode === 'end-on-abort' || this.mode === 'end-on-timeout-empty-read') {
       const done = new Promise<ReturnType<StubPtySession['result']>>((resolve) => {
         request.signal?.addEventListener('abort', () => {
           const start = /__DSH_PERSISTENT_BASH_START_[^_]+(?:-[^_]+)*__/.exec(request.text)?.[0]
           const end = /__DSH_PERSISTENT_BASH_END_[^:]+:/.exec(request.text)?.[0]
-          const output = this.mode === 'end-on-abort'
+          const output = this.mode !== 'wait-for-abort'
             ? `${start ?? ''}\ninterrupted\n${end ?? ''}130\n${this.motd}`
             : 'partial output'
           this.scrollback += output
@@ -146,31 +146,10 @@ class StubPtySession implements TerminalBackendSession {
       this.pendingText = request.text
       return this.operation(Promise.resolve(this.result('', 'inferred_idle')))
     }
-    if (this.mode === 'prompt-after-idle') {
-      if (request.text.length > 0) {
-        const start = /__DSH_PERSISTENT_BASH_START_[^_]+(?:-[^_]+)*__/.exec(request.text)?.[0]
-        const output = `${start ?? ''}\npartial syntax output\n`
-        this.scrollback += output
-        return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
-      }
-      const output = `bash: syntax error\n${this.motd}`
-      this.scrollback += output
-      return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
-    }
-    if (this.mode === 'prompt-only' || this.mode === 'prompt-crlf') {
-      const newline = this.mode === 'prompt-crlf' ? '\r\n' : '\n'
-      const output = `bash: syntax error${newline}${this.motd}${newline}`
-      this.scrollback += output
-      return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
-    }
     const sent = request.text.length > 0 ? request.text : this.pendingText
     this.pendingText = ''
     const start = /__DSH_PERSISTENT_BASH_START_[^_]+(?:-[^_]+)*__/.exec(sent)?.[0]
     const end = /__DSH_PERSISTENT_BASH_END_[^:]+:/.exec(sent)?.[0]
-    if (this.mode === 'incremental-fallback') {
-      const incremental = `${start ?? ''}\nincrement\n${this.motd}`
-      return this.operation(Promise.resolve(this.result(this.motd, 'stdin_read')), incremental)
-    }
     if (this.mode === 'torn-status') {
       const output = `${start ?? ''}\nhello from stub\n${end ?? ''}`
       this.scrollback += output
@@ -189,7 +168,9 @@ class StubPtySession implements TerminalBackendSession {
     }
     const commandOutput = this.mode === 'large'
       ? 'x'.repeat(100)
-      : this.mode === 'nonzero' ? '' : 'hello from stub'
+      : this.mode === 'double-newline'
+        ? 'hello from stub\n'
+        : this.mode === 'nonzero' ? '' : 'hello from stub'
     const exitCode = this.mode === 'nonzero' ? 7 : 0
     const output = `${start ?? ''}\n${commandOutput}\n${end ?? ''}${exitCode}\n${this.motd}`
     this.scrollback += output
@@ -207,7 +188,7 @@ class StubPtySession implements TerminalBackendSession {
   }
 
   read(request: TerminalReadRequest) {
-    if (this.mode === 'empty-read') {
+    if (this.mode === 'empty-read' || this.mode === 'end-on-timeout-empty-read') {
       return { text: '', totalLines: 0, lineBegin: 0, lineEnd: 0, truncated: false }
     }
     if (this.mode === 'stalled-read') {
@@ -315,6 +296,9 @@ describe('tool-bash-persistent', () => {
     expect(text(await call(ctx, owner, 'echo two'))).toBe('hello from stub')
     expect(stub.sessions).toHaveLength(1)
     expect(stub.sessions[0]?.sends).toBe(3)
+    expect(stub.sessions[0]?.sent[0]).toBe('stty -echo')
+    stub.sessions[0]!.mode = 'double-newline'
+    expect(text(await call(ctx, owner, 'double newline'))).toBe('hello from stub')
 
     const ownerWithoutCwd = agent(ctx, undefined)
     expect(text(await call(ctx, ownerWithoutCwd, 'pwd'))).toBe('hello from stub')
@@ -325,7 +309,7 @@ describe('tool-bash-persistent', () => {
     expect(ctx.tools.get('bash')).toBeUndefined()
   })
 
-  it('handles inferred idle, prompt fallback, shell exit, clipping, and cleanup', async () => {
+  it('handles inferred idle, shell exit, clipping, and cleanup', async () => {
     const { ctx, owner, stub, fiber } = await setup({
       backendType: 'stub',
       maxOutputChars: 10,
@@ -335,21 +319,6 @@ describe('tool-bash-persistent', () => {
 
     session.mode = 'idle-then-normal'
     expect(text(await call(ctx, owner, 'silent then complete'))).toContain('hello from')
-
-    session.mode = 'incremental-fallback'
-    session.scrollback = ''
-    expect(text(await call(ctx, owner, 'incremental fallback'))).toBe('increment')
-
-    session.mode = 'prompt-only'
-    const promptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(promptFallback).toContain('bash: synt')
-    expect(promptFallback).not.toContain('DSH_PERSISTENT_BASH_PROMPT')
-
-    session.mode = 'prompt-crlf'
-    session.scrollback = ''
-    const crlfPromptFallback = text(await call(ctx, owner, 'bad {'))
-    expect(crlfPromptFallback).toContain('bash: synt')
-    expect(crlfPromptFallback).not.toContain('DSH_PERSISTENT_BASH_PROMPT')
 
     session.mode = 'end-only'
     session.scrollback = ''
@@ -435,19 +404,6 @@ describe('tool-bash-persistent', () => {
     expect(text(await call(ctx, owner, 'paged output'))).toBe('hello from stub')
   })
 
-  it('sanitizes a prompt fallback reached after multiple polling rounds', async () => {
-    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
-    await call(ctx, owner, 'warm up')
-    const session = stub.sessions[0]!
-    session.mode = 'prompt-after-idle'
-    session.scrollback = ''
-    const result = text(await call(ctx, owner, 'bad {'))
-    expect(result).toContain('partial syntax output')
-    expect(result).toContain('bash: syntax error')
-    expect(result).not.toContain('DSH_PERSISTENT_BASH_PROMPT')
-    expect(result).not.toContain('DSH_PERSISTENT_BASH_START')
-  })
-
   it('does not attribute old scrollback truncation to a complete current command', async () => {
     const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
     await call(ctx, owner, 'warm up')
@@ -467,6 +423,16 @@ describe('tool-bash-persistent', () => {
     expect(text(result)).toContain('partial output')
     expect(text(result)).toContain('next bash call starts from the workspace')
     expect(stub.sessions[0]?.closed).toContain('persistent bash command timed out')
+  })
+
+  it('uses operation output when a timed-out completion is absent from scrollback', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub', timeoutMs: 10 })
+    await call(ctx, owner, 'warm up')
+    stub.sessions[0]!.mode = 'end-on-timeout-empty-read'
+    const result = text(await call(ctx, owner, 'hang'))
+    expect(result).toContain('timed out after 0 seconds or experienced an OOM error')
+    expect(result).toContain('interrupted')
+    expect(result).not.toContain('DSH_PERSISTENT_BASH_END')
   })
 
   it.each(['wait-for-abort', 'end-on-abort'] as const)(
